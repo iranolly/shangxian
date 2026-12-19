@@ -21,8 +21,92 @@ pub const RENOTIFY_AFTER: Duration = Duration::from_secs(30 * 60);
 /// 巡检周期。
 pub const TICK: Duration = Duration::from_secs(5);
 
+// ---------- 无人登录期间的待补报通知（D6 §3.6） ----------
+
+/// 一条攒下来、等人登录后补报的通知。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingNotice {
+    pub at: i64,
+    pub text: String,
+}
+
+/// 最多攒这么多条，超了丢最老的（防某个故障反复刷屏）。
+const MAX_PENDING: usize = 50;
+
+fn pending_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("notify-pending.json")
+}
+
+fn cursor_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("notify-cursor.json")
+}
+
+/// 水位：界面补报到哪一条了。
+///
+/// 单独一个小文件，**不往 `state.json` 里塞**：那个文件的版本号一旦变动会整份作废
+/// （D6 §4.3）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct NotifyCursor {
+    consumed_up_to: i64,
+}
+
+fn read_pending(data_dir: &std::path::Path) -> Vec<PendingNotice> {
+    std::fs::read_to_string(pending_path(data_dir))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<PendingNotice>>(&t).ok())
+        .unwrap_or_default()
+}
+
+/// 记一条「回头补报」的通知（只有常驻核心会调）。
+pub fn record_pending(data_dir: &std::path::Path, text: &str) {
+    let mut list = read_pending(data_dir);
+    list.push(PendingNotice {
+        at: shangxian_core::state::now_ms(),
+        text: text.to_string(),
+    });
+    if list.len() > MAX_PENDING {
+        let drop = list.len() - MAX_PENDING;
+        list.drain(0..drop);
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    if let Ok(text) = serde_json::to_string_pretty(&list) {
+        let _ = std::fs::write(pending_path(data_dir), text);
+    }
+}
+
+/// 取未补报的通知；`consume = true` 时把水位推到取走过的最新一条。
+pub fn pending_notices(data_dir: &std::path::Path, consume: bool) -> serde_json::Value {
+    let cursor: NotifyCursor = std::fs::read_to_string(cursor_path(data_dir))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let items: Vec<PendingNotice> = read_pending(data_dir)
+        .into_iter()
+        .filter(|n| n.at > cursor.consumed_up_to)
+        .collect();
+    if consume && !items.is_empty() {
+        let newest = items.iter().map(|n| n.at).max().unwrap_or(cursor.consumed_up_to);
+        let next = NotifyCursor {
+            consumed_up_to: newest,
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&next) {
+            let _ = std::fs::create_dir_all(data_dir);
+            let _ = std::fs::write(cursor_path(data_dir), text);
+        }
+    }
+    serde_json::json!({
+        "items": items,
+        "consumedUpTo": cursor.consumed_up_to,
+    })
+}
+
 /// 起通知线程（每 5 秒查一次）。
-pub fn spawn_guard(guardian: Arc<Mutex<Guardian>>, app: AppHandle) {
+///
+/// 常驻核心（会话 0）里弹不出 toast，于是把本该弹的内容**攒起来**，等有人登录、
+/// 桌面壳连上来时补报一次（D6 §3.6）。
+pub fn spawn_guard(guardian: Arc<Mutex<Guardian>>, app: AppHandle, data_dir: std::path::PathBuf) {
     std::thread::spawn(move || {
         let mut tracker = NotifyTracker::new(DOWN_AFTER, RENOTIFY_AFTER);
         loop {
@@ -51,6 +135,12 @@ pub fn spawn_guard(guardian: Arc<Mutex<Guardian>>, app: AppHandle) {
             for toast in notify::summarize(&notices) {
                 if quiet_on && toast.is_down {
                     log_info(TAG_NOTIFY, "免打扰时段，已跳过一条断开提醒");
+                    continue;
+                }
+                if crate::mode::is_daemon() {
+                    // 会话 0 里没人看得见：落一条待补报，登录后由界面汇总弹一次
+                    record_pending(&data_dir, &format!("{}：{}", toast.title, toast.body));
+                    log_info(TAG_NOTIFY, &format!("{}（无人登录，已记为待补报）", toast.body));
                     continue;
                 }
                 send_toast(&app, &toast.title, &toast.body);

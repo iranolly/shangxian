@@ -12,19 +12,23 @@
 //! 同一个会话里再点一次图标时，single-instance 插件（最先注册的插件）会先接管：
 //! 唤起已有窗口后让新实例退出，根本走不到这里；能走到这里的「已在运行」，
 //! 基本都是另一个 Windows 会话的重复启动，弹提示并退出。
+//!
+//! 三态锁（D6 §3.4）：结果只有「拿到」与「别人占着」两种，**没有"放行"**那种给看护用。
+//! 看护路径走 [`acquire_guardian`]——两个看护会抢同一个本机端口、抢着拉起服务。
 
 use std::path::Path;
 
 /// 全局互斥量的名字（冻结，改动等于换了把锁）。
 pub const GLOBAL_MUTEX: &str = r"Global\Shangxian.App.v1";
 
-/// 启动时的占用判定结果。
+/// 启动时的占用判定结果（三态，D6 §3.4）。
 pub enum Singleton {
     /// 拿到锁了；token 活着期间独占，进程退出自动释放。
     Acquired(SingletonToken),
-    /// 已经有一个实例在跑。
-    AlreadyRunning {
-        /// true = 在另一个 Windows 会话（比如另一账号的远程桌面）里跑着。
+    /// 拿不到：**已经有实例在跑看护**（另一个会话的桌面壳，或会话 0 里的常驻核心）。
+    BlockedByHolder {
+        /// true = 在另一个 Windows 会话里跑着（另一账号的远程桌面、或常驻核心）。
+        /// 同会话的重复启动轮不到这里——那种情况早被 single-instance 插件接走了。
         other_session: bool,
     },
 }
@@ -61,8 +65,25 @@ impl Drop for SingletonToken {
     }
 }
 
-/// 取独占权。数据目录必须已经解析好（便携模式同样适用）。
+/// 桌面壳路径：两层锁都拿不到时宁可放行，也不把用户卡在启动界面。
 pub fn acquire(data_dir: &Path) -> Singleton {
+    try_acquire(data_dir, true)
+}
+
+/// 常驻核心路径：**拿不到就是不许跑**（D6 §3.4 第 2 条）。
+///
+/// 绝不返回「放行」凭据：核心负责建隧道、拉起本机服务，两个核心同时看护会抢同一个
+/// 本机端口、抢着拉起同一批服务。拿不到时的表现由调用方决定——核心是记日志 + 正常
+/// 退出码（另一个核心在跑，不算故障）。
+pub fn acquire_guardian(data_dir: &Path) -> Option<SingletonToken> {
+    match try_acquire(data_dir, false) {
+        Singleton::Acquired(token) => Some(token),
+        Singleton::BlockedByHolder { .. } => None,
+    }
+}
+
+/// 真正的取锁逻辑。`allow_detached` 的取舍见上面两个入口的说明。
+fn try_acquire(data_dir: &Path, allow_detached: bool) -> Singleton {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{
@@ -80,7 +101,7 @@ pub fn acquire(data_dir: &Path) -> Singleton {
             let err = unsafe { GetLastError() };
             if err == ERROR_ALREADY_EXISTS {
                 unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-                return Singleton::AlreadyRunning {
+                return Singleton::BlockedByHolder {
                     other_session: true,
                 };
             }
@@ -90,7 +111,7 @@ pub fn acquire(data_dir: &Path) -> Singleton {
             });
         }
         if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
-            return Singleton::AlreadyRunning {
+            return Singleton::BlockedByHolder {
                 other_session: true,
             };
         }
@@ -104,16 +125,24 @@ pub fn acquire(data_dir: &Path) -> Singleton {
         }),
         Err(locked) => {
             if locked {
-                Singleton::AlreadyRunning {
+                Singleton::BlockedByHolder {
                     other_session: false,
                 }
-            } else {
+            } else if allow_detached {
                 // 两个都拿不到：记录一笔，继续启动（不卡死用户）。
                 shangxian_core::log::log_warn(
                     shangxian_core::log::TAG_SESSION,
                     "未能获取独占锁（系统策略或目录权限），本次不会阻止重复启动",
                 );
                 Singleton::Acquired(SingletonToken::detached())
+            } else {
+                shangxian_core::log::log_warn(
+                    shangxian_core::log::TAG_SESSION,
+                    "未能获取独占锁（系统策略或目录权限）：常驻核心不冒险运行，避免出现两个看护",
+                );
+                Singleton::BlockedByHolder {
+                    other_session: false,
+                }
             }
         }
     }
@@ -149,6 +178,10 @@ fn open_exclusive(data_dir: &Path) -> Result<std::fs::File, bool> {
 pub fn show_same_session_dialog() {
     #[cfg(windows)]
     {
+        // 常驻核心里禁止任何阻塞弹框：会话 0 没人点，一点就挂死（D6 §3.4 第 4 条）。
+        if !crate::mode::can_show_dialogs() {
+            return;
+        }
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
         };
@@ -173,6 +206,10 @@ pub fn show_same_session_dialog() {
 pub fn show_already_running_dialog() {
     #[cfg(windows)]
     {
+        // 常驻核心里禁止任何阻塞弹框：会话 0 没人点，一点就挂死（D6 §3.4 第 4 条）。
+        if !crate::mode::can_show_dialogs() {
+            return;
+        }
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
         };
@@ -214,12 +251,22 @@ mod tests {
     #[test]
     fn second_acquire_is_blocked() {
         // 全局互斥量是进程级固定名字：同进程第二次 acquire 必须被拦。
+        // 注意：看护路径用的是**同一把锁**，所以两件事必须写在同一个测试里——
+        // cargo 的测试是并行跑的，拆成两个测试会互相抢锁、随机失败。
         let dir = temp_dir("global");
         let first = acquire(&dir);
         assert!(matches!(first, Singleton::Acquired(_)));
         let second = acquire(&dir);
-        assert!(matches!(second, Singleton::AlreadyRunning { .. }));
+        assert!(matches!(second, Singleton::BlockedByHolder { .. }));
+        assert!(
+            acquire_guardian(&dir).is_none(),
+            "已经有人占着：核心只许直接拿不到，不许拿到空凭据（否则会出现两个看护）"
+        );
         drop(first);
+        assert!(
+            acquire_guardian(&dir).is_some(),
+            "持有者退出后，核心要能重新拿到锁"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

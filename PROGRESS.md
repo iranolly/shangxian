@@ -302,3 +302,154 @@ cargo test -p shangxian-core --test guardian_docker -- --ignored   # 需靶机
 - **验证**（写开发指南时逐条核对，可离线实跑的当场跑过）：`cargo test -p shangxian-core` 359 通过 / 0 失败 / 8 跳过；`cargo test -p shangxian-cli` 22 通过；`cargo test -p shangxian-core --test env_checks` 10 通过；`bash -n build-release.sh` 语法 OK；`node -p` 读版本号 0.6.1。
 - **打包验证**：`bash build-release.sh` 成功；`7z l` 确认安装包里 `AGENTS.md` / `SKILL.md` / `使用指南.md` 与 app.exe、cli.exe 同层；便携包根层同样三份（Python zipfile 读回，中文文件名带 UTF-8 标志）；`sha256sum -c SHA256SUMS` 两个产物 OK。
 - **文件**：`AGENTS.md`（新）、`docs/使用指南.md`（改名）、`docs/AGENTS.md`、`README.md`、`skills/shangxian/SKILL.md`、`packaging/说明.txt`、`build-release.sh`、`app/src-tauri/tauri.conf.json`、`cli/src/main.rs`、`PROGRESS.md`。
+
+## 修复：错误归类抢档 + 云端残留清理文案（2026-10-18）
+
+真机症状：重启电脑后两条隧道都起不来，界面提示「密钥文件不可用」，手机访问 `piweb.iranol1.xyz` 显示「请重试」，20 次失败后 `retryStopped`。
+
+根因（三条，均已实测确认）：
+
+1. **服务器侧陈旧会话占着端口**：客户端重启后，服务器上的旧 sshd 会话进程不会自己退出（实测存活 2 天 12 小时、4 小时 57 分各一个），继续占着 13041 / 18787 → 新连接一律 `remote port forwarding failed`，公网访问打到死通道，所以手机看到「请重试」。
+   清掉办法（服务器上，非 root 也能用）：`ps -eo pid,user,etime,args | grep 'sshd: <账号>'`，把 `etime` 明显偏长的那几个 `kill` 掉。注意该环境下 `lsof` / `fuser` / `ss -ltnp` 都看不到持有者，`/proc/<pid>/fd` 也是 `Permission denied`。
+   **长期解法**（服务器侧，可根治）：`sshd_config` 加 `ClientAliveInterval 30` + `ClientAliveCountMax 3`，死会话 90 秒内自动回收。
+2. **归类抢档 bug**（已修 `core/src/reason.rs`）：`has("no such file") || has("identity file")` 排在 `has("remote port forwarding failed")` 之前，而隧道 ssh 常带 `-v`，输出里必然有 `get_agent_identities: ... No such file or directory` 和 `identity file ... type -1` → 「云端端口被占」**永远**被误判成 `KeyUnusable`，正确的 `RemotePortBusy` 就在下一行、永远命中不到（把人往「去修密钥」的错方向引）。
+   修法：端口失败的判定提到密钥判定之前；密钥判定收窄成 `no such identity` / `not accessible` / `invalid format` / `error in libcrypto` / `bad permissions` / `unprotected private key`。`RemotePortBusy` 文案补上「常见于上次连接的残留」，`CleanupFail` 文案与修法改成能照着做的。
+3. **云端清理看不到持有者**：`core/src/cleanup.rs` 按 inode 扫 `/proc/<pid>/fd` 找端口持有者，陈旧 sshd 会话的 fd 目录读不到 → 永远 `NO_OWNER` → `cleanupFail`。该环境下非 root 确实定位不到，故**不改脚本**（红线：清理远端只按端口找持有者，绝不按用户名全杀），只改文案让人知道下一步做什么。
+
+**验证**：`cargo test -p shangxian-core` = 369 passed / 0 failed / 9 ignored；新增真机形态用例（带 `-v` 样板行 + 端口失败的尾部必须归 `RemotePortBusy`；只有 agent 样板行时不许归 `KeyUnusable`；真密钥出错仍要认出）。
+
+**恢复线上服务**：`cli.exe tunnel stop <id> --yes` 再 `tunnel start <id>`（本次两条隧道都已恢复，服务器侧 `13041 → 200 OK`、`18787 → 302`）。
+
+## 客户端兜底：关机前断开隧道 + 环境类失败不再停手（2026-10-18）
+
+服务器侧根治（`ClientAliveInterval`）要用户去面板配；客户端这两条已实现：
+
+1. **关机/注销前先断开隧道**（新模块 `app/src-tauri/src/shutdown.rs`）
+   - 为什么得自己建窗：tao 明确不处理 `WM_QUERYENDSESSION`（源码注释写着等 Tauri 出对应机制），只在 `WM_ENDSESSION` 里直接 `process::exit(0)`——走到那里已经没机会关连接了。
+   - 做法：建一个**不可见的顶层窗口**（message-only 窗口收不到广播消息，所以不能用），接 `WM_QUERYENDSESSION` → 调 `Guardian::stop_tunnels_for_shutdown()`（只停隧道、不动 `enabled`、不碰本机服务）→ 返回 TRUE 放行关机。趁网络还在把连接关干净，服务器立刻回收远端端口。
+   - 取消兜底：3 秒后看 `GetSystemMetrics(SM_SHUTTINGDOWN)`，不在关机就按配置把隧道拉回来（`Guardian::revive_enabled_tunnels()`）——关机被别的程序取消时，用户不该发现隧道少了。
+   - 新增 windows-sys 特性 `Win32_System_LibraryLoader`（`GetModuleHandleW`）。
+2. **环境类失败不再计入停手上限**（`core/src/supervisor.rs`）
+   - `RemotePortBusy` / `NetTimeout` / `ConnReset` 不算「配置写错」，不计入 `MAX_ATTEMPTS_BEFORE_STOP`；碰到就继续按 30 秒退避重试。真机撞过：重启后服务器上还挂着旧会话，8.5 分钟就停手、要用户手工点「暂停→开始发布」。
+   - 同时把之前攒的次数清零，免得「环境问题攒够 20 次 + 后来真写错一次」直接被判停手。
+
+**验证**：`cargo test -p shangxian-core` = 371 passed / 0 failed / 9 ignored（新增 2 个用例：①环境类/配置类的分类判定；②真起一个立刻退出的进程 + 日志写「端口绑不上」，跑满 40 轮仍不停手且原因码是 `RemotePortBusy`）；`cargo build -p app` 通过。
+
+**踩坑**：被超时杀掉的上一次测试会在 18091 留一个 python `http.server`，让 `env_checks::local_service_start_stop_and_watch` 认领到它、报「应该有进程号」——重跑前先清掉那个孤儿进程。
+
+**换版与验收（19:08）**：`cargo build --release -p app` 3 分 55 秒通过（只重编 exe，不走打包脚本）→ 用临时计划任务（`InteractiveToken`）把 app.exe 拉进用户会话 1（从我这边 shell 直接起会落到会话 0，用户看不见）→ PID 28484 在 Console 会话、两条隧道自动恢复。端到端验：服务器侧打 `127.0.0.1:13041` = 200、`18787` = 302；公网两个域名回 401 是 nginx 的密码，本来就该有。日志出现「已接上关机钩子」= 新代码确实在跑。临时任务已删，`\Shangxian` 下没留东西。
+
+**顺带查清的机理**（对 D6 有用）：
+- 正常杀掉客户端进程（`cli app stop-all` 停隧道 + 杀 app.exe）后：服务器上的**转发端口会被释放**（新隧道能重新绑上 13041，转发通路实测 200/302），但 sshd 的**会话进程会滞留**（观察到 7 分钟以上；最夸张的一次是重启后挂了 2 天 12 小时）。滞留会话不占端口，属视觉噪音。
+- 真正让人踩坑的是**重启 / 断电**：客户端来不及发 FIN，服务器上的 listener 还在，新隧道一律 `RemotePortBusy`。所以「关机前先断隧道」这条路是对的——趁网络还在把连接关干净，listener 立即释放。
+- 非 root 清不掉远端残留：`sshd: cgt [priv]` 是 root 进程（`kill` 报 Operation not permitted），普通会话进程能杀（杀掉后 root 的 [priv] 也跟着退了）。与 D6「客户端只改文案、根治靠服务端」的结论一致。
+
+**翻车与修正：把「开发版」当成发布版装上了（19:20–19:28）**
+- 症状：用户打开界面看到「localhost 拒绝连接」。
+- 根因：上一轮图快直接跑了 `cargo build --release -p app`。`app/src-tauri/Cargo.toml` 里**没有 `custom-protocol` 特性**，cargo 这么编出来的是开发版行为——界面去加载 `devUrl`（`http://localhost:1420`），而 Vite 没在跑，于是拒绝连接。发布版必须走 tauri CLI（`build-release.sh` 或 `npx tauri build --no-bundle`），由 CLI 带 `custom-protocol`。
+- 修正：`cd app && npx tauri build --no-bundle` → 2 分 57 秒出 `target/release/app.exe`（8419328 字节，比误编的那版大 128 KB = 内嵌的前端资源）。重开后 PID 30196 在 Console 会话 1，隧道两条恢复，服务器侧 13041→200 / 18787→302，`netstat` 里没有连 1420 的痕迹，exe 里能搜到打包产物名。
+- 连带踩到：强杀应用后 `RegisterApplicationRestart`（崩溃自动恢复）会在一分钟内把它**拉起来一个会话 0 的副本**，锁住 exe → 重编报 `os error 5 拒绝访问`。重编前先写 `<数据目录>/crash-recovery.off` 关掉自动恢复，再 `taskkill /F /T`；拉起来的新副本读到标记会自己注销登记。收尾记得删掉标记。
+
+## D6 常驻核心：S1 完成（2026-10-18 晚）
+
+**目标**：`app.exe --daemon` 能在会话 0 独立跑看护 + 控制通道，不开窗、不进托盘、不弹框。
+
+**代码**
+- 新增 `app/src-tauri/src/mode.rs`：`AppMode{Embedded,Daemon,Client}` + `StartArgs` 参数收口（`--daemon` 与 `--hidden` 同时给以 `--daemon` 为准）+ 进程级身份原子量（`mark/current_mode/is_daemon/dialogs_allowed/can_show_dialogs`）。
+- `singleton.rs`：`AlreadyRunning` → `BlockedByHolder`（三态）；新增 `acquire_guardian()`——**看护路径不提供「放行」回落**（两个看护会抢本机端口、抢着拉起同一批服务），拿不到就 `None`；两个弹框函数在核心模式下直接返回。
+- `recovery.rs`：登记命令行按身份拼（核心 = `--hidden --recovered --daemon`）；崩溃计数文件拆两份（核心用 `recovery-core.json`）。
+- `lib.rs`：`run()` 用 `mode::parse` 统一解析并**先定身份**；核心模式不注册 single-instance 插件（它的回调专门用来建窗口）；`setup()` 核心走 `acquire_guardian`（被占 → 记日志 + 退出码 0），打完该打的日志后 **early return**（跳过托盘、窗口矩阵、通知线程、更新检查）；`fatal_dialog` 在核心模式只写日志；`on_exit(ctx, mode)` 按模式分叉（客户端模式不碰 `state.json` / `ctl.json` / 电源回调）。
+
+**验证（真机，会话 0）**
+
+| # | 做什么 | 结果 |
+|---|---|---|
+| 1 | 从会话 0 起 `app.exe --daemon` | ✅ 进程落在 Services 会话 0；日志「常驻核心已启动」→「已就绪：无窗口、无托盘，只跑看护与控制通道」；两条隧道自动起来 |
+| 2 | 另开 `cli.exe status` 问状态 | ✅ 控制通道通（CLI 找到核心的 ctl 端口并拿到状态） |
+| 3 | 再起第二个 `--daemon` | ✅ 立刻退出（退出码 0，**没被弹框挂死**），日志「看护锁已被占：本次不启动常驻核心」，原核心不受影响 |
+| 4 | 服务器侧打端口 | ✅ 13041→200、18787→302 |
+| 5 | `cargo test -p app` | ✅ 34 passed / 0 failed，连跑 3 次稳定（新增 mode 用例 5 个；看护锁的断言并进 `second_acquire_is_blocked`——同一把全局锁，拆成两个测试会并行互抢） |
+| 6 | **S7**：强杀核心看 WER 捞不捞回来 | ❌ 80 秒内没回来 → 会话 0 不依赖 `RegisterApplicationRestart`，**S2 必须用任务 `RestartCount=3` / `RestartInterval=PT1M` 兜底** |
+
+**踩坑**：`cargo test -p app` 要用全局互斥量，跑之前必须先停掉正在跑的应用（含常驻核心）。本次先 `touch %APPDATA%\Shangxian\crash-recovery.off` 再杀，免得多出一份会话 0 的副本锁住 exe，收尾再把标记删掉。
+
+**下一步**：S2 = 计划任务封装（S4U、开机 +15 秒、两个电池项关掉、`ExecutionTimeLimit=PT0S`、RestartCount）+ 提权安装 + `--task-status`。
+
+## D6 常驻核心：S2 完成（2026-10-18 晚）
+
+**目标**：应用自己会建 / 删 / 查「开机拉起常驻核心」的计划任务，用户只需要在设置页点一次开关（外加一次管理员授权）。
+
+**代码**
+- 新增 `app/src-tauri/src/taskschd.rs`：`TaskPlan`（纯数据，硬清单全在这儿，可单测逐项核对）+ `install` / `remove` / `status`（走 `ITaskService` COM，不用 `schtasks /XML`——它会把 RunLevel 丢掉）+ 提权结果文件 `task-result.json` 与状态文件 `task-status.json`。查不到任务算「没装」，不是错误。
+- 新增 `app/src-tauri/src/elevate.rs`：`ShellExecuteExW(verb="runas")` 拉起 `--install-task` / `--uninstall-task`，等它退出（上限 2 分钟），再读结果文件；UAC 取消（错误码 1223）给人话。
+- `mode.rs`：加 `--install-task` / `--uninstall-task` / `--task-status` / `--expect-user <域\用户>` 解析（`StartArgs` 从 Copy 改成 Clone）。
+- `lib.rs`：`run_task_action()`——提权子进程入口，先核对身份（防 UAC 用了别的管理员账号），结论落盘；`autostart_enabled()` 改看任务并比对 exe 路径（防"重装到别的目录、开关显示开着却不生效"）；`apply_autostart(enabled, data_dir)` = Run 键 + 计划任务一起管。
+- `ctl.rs`：`set_autostart` 传数据目录；常驻核心里直接拒绝这条（会话 0 弹不出 UAC）。
+- `core/src/log.rs`：加 `TAG_TASK`（"自启"）。
+- 依赖：`windows` 0.62（`Win32_System_TaskScheduler` / `Com` / `Variant`）；windows-sys 补 `Win32_UI_Shell` 与 `Win32_System_Registry`（后者是 `ShellExecuteExW` 在 windows-sys 里奇怪的归类）。
+
+**验证（真机）**
+
+| # | 做什么 | 结果 |
+|---|---|---|
+| 1 | `app.exe --install-task --expect-user DESKTOP-NE8FEUA\cgt` | ✅ 退出码 0，结果文件：「开机自动启动已开启…」 |
+| 2 | 核对注册后的任务 XML | ✅ `LogonType=S4U`、`DisallowStartIfOnBatteries=false`、`StopIfGoingOnBatteries=false`、`ExecutionTimeLimit=PT0S`、`MultipleInstancesPolicy=IgnoreNew`、`Delay=PT15S`、`RestartOnFailure{Count 3, Interval PT1M}`、Command/Arguments 都对 |
+| 3 | 剧本 2：`schtasks /run /tn "\Shangxian\Core"` | ✅ 核心在**会话 0** 起来、日志「常驻核心已就绪」、两条隧道发布中、服务器侧 13041→200 / 18787→302 |
+| 4 | 重复触发任务 | ✅ `IgnoreNew` 直接忽略，进程数仍是 1 |
+| 5 | `--task-status` | ✅ 没装时 `installed:false` 且无错误；装了以后回读的硬清单值全部正确、`pathMatchesCurrent:true` |
+| 6 | `--uninstall-task` + 配置文件比对 | ✅ 任务消失、**config.json 的 md5 一字未变**（"删任务不删配置"这条不变量成立） |
+| 7 | `cargo test -p app` | ✅ 41 passed / 0 failed（应用停着时；开着应用则 `second_acquire_is_blocked` 必然失败，已写进 `AGENTS.md` 常见坑） |
+
+**还没验的**：提权那条路（`ShellExecuteExW runas` 的完整链路，含 UAC 框）要真人点一次才能走通——留到 S5 剧本 1，由用户点设置页开关验证。
+
+**下一步**：S3 = 21 条命令改走 `ctl::dispatch` + 客户端模式转发层 + `test_notification` / `get_pending_notices` 两个新方法 + 版本握手。
+
+## D6 常驻核心：S3 完成（2026-10-18 晚）
+
+**目标**：界面从「自己干」改成「遥控核心」——所有命令走统一入口，核心在跑时界面纯客户端。
+
+**代码**
+- `ctl.rs`：`Ctx` 加 `mode` 字段；新增 `call(ctx, method, params)` —— **这就是 D6 §4.2 里那个"缝"**：内嵌/核心本地执行，客户端模式转发给核心（走 `cli.exe` 同一套协议，所以界面能改的命令行也能改）。
+- `lib.rs`：`setup()` 开头先**定身份**（`app_running()` ping 通 = 客户端模式，不碰看护锁）；客户端模式跳过：控制通道（`ctl.json` 归核心）、关机钩子、看护轮询、状态落盘、通知线程、电源回调、更新检查；`on_exit` 已按模式分叉（客户端只写事件、不 flush state、不删 ctl.json、不注销电源回调）。
+- **21 条命令**全部改走 `ctl::call`（服务 9 条 + 隧道 5 条 + 服务器 3 条 + 通知/日志 4 条）；`ctl_sync!` / `ctl_async!` 两个宏也从 `dispatch` 改成 `call`（顺带让 `restore_deleted`/`purge_deleted` 这些也能在客户端模式下正确转发）。
+- 通知补报（§3.6）：核心在会话 0 弹不出 toast → `notify::record_pending()` 落 `<数据目录>/notify-pending.json`；水位存独立文件 `notify-cursor.json`（**不碰 state.json**）；新增 ctl 方法 `get_pending_notices`（带 `consume`）；壳上线后 `report_pending_notices()` 取走并汇总成一条 toast。
+- 版本握手（§4.4）：比 `主.次`，不一致 → 只读降级提示（"核心版本较旧，请重启应用"）。
+- core 类型补 `Serialize`/`Deserialize`（View 类补反序列化、Input 类补序列化），为了跨进程搬运。
+
+**验证（真机）**
+
+| # | 做什么 | 结果 |
+|---|---|---|
+| 1 | 核心在会话 0 跑起来 | ✅ 日志「常驻核心已就绪」 |
+| 2 | 桌面壳（会话 1）启动 | ✅ 日志「客户端模式：常驻核心在跑（进程号 44584，版本 v0.6.4），看护与发布归它管」 |
+| 3 | 壳有没有抢 `ctl.json` | ✅ `cli.exe status` 问出来的还是**核心的进程号** → 壳没建自己的通道（§3.7 的 P0 不变量成立） |
+| 4 | 壳有没有重复拉起 | ✅ `ssh.exe` 只有 2 个（每个隧道一个），核心日志无重复 Start |
+| 5 | **杀掉壳** | ✅ 核心照常在跑、两条隧道仍「发布中」、服务器侧 13041→200 / 18787→302 ← 「关界面不影响发布」 |
+| 6 | 测试 | ✅ app 42 passed（含新增的「客户端转发」用例：真起控制通道 + 真转发 + 内嵌路径不走转发）；core 371 passed |
+
+**踩坑（重要）**：`cargo test -p app` 的 **debug** 测试二进制在这台机器上启动即挂（`0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND`），但：① 应用本体（debug 与 release）都能正常运行；② 同一个 `windows` crate 的最小工程没这问题；③ 我写的 PE 导入表检查器确认"所有静态导入的函数都存在"；④ **release 版的测试二进制完全正常**。结论：debug 测试链接层面的怪毛病，**跑 app 的测试请用 `cargo test -p app --release`**（已记进 AGENTS.md）。
+
+**下一步**：S4 = 托盘/退出口径（客户端模式文案 + 退出走 ctl 停核心）、设置页开关文案、文档同步；S5 = 卸载/升级钩子 + 真机验收 + 并入 DESIGN.md。
+
+## D6 常驻核心：S4 + S5 完成（2026-10-18 深夜）
+
+**S4（托盘 / 退出 / 界面文案 / 文档）**
+- 托盘按身份换文案（§3.8）：客户端模式 → 「退出窗口（发布继续）」+「停止发布（连核心一起停）」；「退出」不再弹"会断网"的确认框；"停止发布"改成**通过 ctl 让核心停**（而不是停壳自己）。
+- 设置页：「开机自动启动（不需要登录也生效）」+ 说明"要一次管理员授权、关掉回到登录后才连"；开关加了「等授权…」的进行中状态（等 UAC 那几秒）。
+- 文档：`docs/AGENTS.md` 的 `set_autostart` 加警告（会弹 UAC、无人值守别调、常驻核心里直接拒绝）；`docs/使用指南.md` 设置页表格改写 + 新增 7.3「不开机登录也能连」。
+
+**S5（安装器 / 设计并入 / 发布）**
+- NSIS 钩子（`app/src-tauri/nsis/hooks.nsh`）：新增 `SX_STOP_CORE`（装/卸前先 `schtasks /end` 停掉会话 0 的核心——不停的话 app.exe 被占用、卸载删不掉，而且下次开机它还会去拉一个已被删除的 exe）与 `SX_DELETE_TASK`（**只有真卸载才删任务**；覆盖升级不动它，因为 exe 路径没变、任务接着用就行）。
+- `DESIGN.md` 新增 `## 13. 常驻核心与免登录开机自启（D6）`：架构图、硬清单表、文件所有权表、命令与开关语义、9 条验收、边界与不做。
+- `AGENTS.md`：`cargo test -p app` 补两条坑——① 本机要用 `--release`（debug 测试二进制启动即 `0xc0000139`，release 版正常）；② 装了后台核心要先 `schtasks /end /tn "\Shangxian\Core"` 再跑测试。
+- 发布：`bash build-release.sh` → `Shangxian_0.6.4_x64-setup.exe`（3.3 MB）+ `shangxian-v0.6.4-portable.zip`（4.5 MB）+ SHA256；新 release 已在本机跑起来（PID 42824、会话 1、两条隧道发布中）。
+
+**还剩真人验收（我这边做不了的部分）**
+
+| # | 步骤 | 期望结果 |
+|---|---|---|
+| 1 | 设置页点「开启」→ UAC 点「是」 | 开关变「取消」；任务计划程序里出现 `\Shangxian\Core` |
+| 2 | 重启电脑，**停在登录界面 3 分钟不登录** | 手机走流量能打开 `https://piweb.iranol1.xyz` ← 核心验收 |
+| 3 | 登录进桌面 | 窗口直接显示在跑的状态，无「第二个实例」提示 |
+| 4 | 登录后注销一次 | 隧道不断 |
+| 5 | 关掉开关（再一次 UAC） | 任务消失，回到「登录后才连」 |

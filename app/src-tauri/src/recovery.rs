@@ -45,7 +45,12 @@ fn now_ms() -> u64 {
 }
 
 fn state_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("recovery.json")
+    // 核心与壳各记一份（D6 §3.9）：混用会让「核心崩 3 次」连带停掉界面的自动恢复。
+    if crate::mode::is_daemon() {
+        data_dir.join("recovery-core.json")
+    } else {
+        data_dir.join("recovery.json")
+    }
 }
 
 fn read_file(data_dir: &Path) -> Option<RecoveryFile> {
@@ -70,7 +75,8 @@ fn write_file(data_dir: &Path, file: &RecoveryFile) {
 
 /// 开关崩溃自动恢复：登记 / 注销 `RegisterApplicationRestart`。
 ///
-/// 登记的命令行固定是 `--hidden --recovered`（D1 §2.3）。返回 `Err` 时给的是
+/// 登记的命令行按身份拼（D6 §3.9）：常驻核心是 `--hidden --recovered --daemon`，
+/// 否则 WER 把核心捞回来时会变成一个会话 0 里的无窗口 GUI 进程。返回 `Err` 时给的是
 /// 人话原因，调用方把它显示成顶栏警告即可，不要阻断启动。
 pub fn install(enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
@@ -80,7 +86,12 @@ pub fn install(enabled: bool) -> Result<(), String> {
             UnregisterApplicationRestart,
         };
         if enabled {
-            let cmdline: Vec<u16> = "--hidden --recovered\0".encode_utf16().collect();
+            let cmdline_text = if crate::mode::is_daemon() {
+                "--hidden --recovered --daemon"
+            } else {
+                "--hidden --recovered"
+            };
+            let cmdline: Vec<u16> = cmdline_text.encode_utf16().chain(std::iter::once(0)).collect();
             let hr = unsafe {
                 RegisterApplicationRestart(cmdline.as_ptr(), RESTART_NO_REBOOT | RESTART_NO_PATCH)
             };
@@ -91,7 +102,7 @@ pub fn install(enabled: bool) -> Result<(), String> {
             }
             shangxian_core::log::log_info(
                 shangxian_core::log::TAG_CRASH,
-                "已登记崩溃自动恢复（重启参数 --hidden --recovered）",
+                &format!("已登记崩溃自动恢复（重启参数 {cmdline_text}）"),
             );
         } else {
             unsafe { UnregisterApplicationRestart() };

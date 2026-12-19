@@ -21,7 +21,7 @@
 use crate::config::{ServerConfig, Tunnel};
 
 /// 示意配置里的一行。
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnippetLine {
     pub text: String,
@@ -29,7 +29,7 @@ pub struct SnippetLine {
     pub is_new: bool,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NginxSnippet {
     /// 要新增的几行（复制按钮复制的就是它）；没有内容时为 None

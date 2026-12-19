@@ -112,7 +112,9 @@ cargo test -p shangxian-core --test guardian_docker -- --ignored
 ```bash
 cargo test -p app
 ```
-> Tauri 外壳的单元测试。**必须先退出正在运行的「上线助手」**，否则 `singleton::second_acquire_is_blocked` 会失败（全局互斥量被占）。应用在跑时实测 27 通过 / 1 失败。
+> Tauri 外壳的单元测试。**必须先退出正在运行的「上线助手」**，否则 `singleton::second_acquire_is_blocked` 会失败（全局互斥量被占）。应用在跑时实测 41 通过 / 1 失败。
+> **本机请用 `cargo test -p app --release`**：debug 版测试二进制在这台机器上启动即报 `0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND`（链接层面的怪毛病：应用本体 debug/release 都正常，release 版测试也正常，PE 导入表核过没缺导出）。
+> 另外：如果装过「不需要登录也生效」的后台核心（计划任务 `\Shangxian\Core` 在跑），它持有同一把锁 → 跑测试前先 `schtasks /end /tn "\Shangxian\Core"`。
 
 ## 5. 打包发布
 
@@ -149,11 +151,19 @@ node -p "require('./app/src-tauri/tauri.conf.json').version"
 - **工作区成员**：新加 crate 要登记到根 `Cargo.toml` 的 `members`（见文件顶部）。
 - **不要提交**：`target/`、`app/node_modules/`、`app/dist/`、`app/src-tauri/gen/`、`app/src-tauri/binaries/`、`.setup/`、日志、密钥（对照 `.gitignore`）。`.setup/` 是本机测试环境，里面有私有信息。
 - **安全红线**：私钥、密码、控制令牌不进代码、日志、版本库；诊断包和配置导出默认脱敏；清理远端只按端口找持有者，绝不按用户名全杀。更多见 README 的「安全约定」。
+- **进程红线（2026-11 加）**：**不许杀用户的任何进程**——包括 `app.exe`、它拉起的本机服务、以及用户自己的 `node` / `python` / `photocraft` 等。`taskkill`、PowerShell `Stop-Process`、`pskill`、WMI `Terminate` 都算。
+  - 需要对方退出时：**先问用户**，说明为什么要退、退了会发生什么（隧道断开、本机服务要不要手动起来）、大约多久；得到明确同意后再动手。
+  - 用户自己退出/关闭的，不算违规；但仍要确认真的退干净了（`Get-Process app`）再开始编。
+  - 为什么有这条：2026-11 打包时用 `taskkill /F /T` 强杀了 `app.exe`，`/T` 把应用看护着的本机服务一起带走了，用户的网站和后台程序当场断线。打包多等十分钟，也比杀掉用户正在用的东西便宜。
 - **文档分工**：`docs/AGENTS.md` 只讲怎么用 `cli.exe` 遥控软件；给人看的使用指南在 `docs/使用指南.md`（会随发布包一起发）；开发相关的内容写进根目录这份 AGENTS.md。
 
 ## 7. 常见坑
 
 - 新开的 Git Bash 里 `cargo: command not found`：先跑 `export PATH="$HOME/.cargo/bin:$PATH"`。
+- **别拿 `cargo build --release -p app` 当发布版**：`app/src-tauri/Cargo.toml` 没声明 `custom-protocol` 特性，这么编出来是开发版行为——界面去加载 `http://localhost:1420`，用户看到「localhost 拒绝连接」。只要 exe：`cd app && npx tauri build --no-bundle`（约 3 分钟）；要安装包：`bash build-release.sh`。
+- 重编前先确认没有 `app.exe` 在跑——**先请用户自己在托盘右键退出，不要替他杀**（见上方「进程红线」）。用户退出后 `Get-Process app` 应无输出；若还有进程（例如崩溃自动恢复拉起的会话 0 副本），先问用户能不能把它关掉，同意了再加 `touch "$APPDATA/Shangxian/crash-recovery.off"` 关自动恢复、结束它，收尾把标记删掉。否则 cargo 会在删旧 `app.exe` 处失败（`os error 5`）。
+- 想让应用出现在**用户的桌面会话**（本 agent 的 shell 在会话 0，直接起用户看不见）：建一次性计划任务再运行，用完删掉——
+  `schtasks /create /tn "\Shangxian\LaunchGUI" /tr "\"D:\AI\SSH_Tunnel_manager\target\release\app.exe\" --hidden" /sc once /st 00:00 /ru "<用户名>" /it /f` → `schtasks /run /tn "\Shangxian\LaunchGUI"` → `schtasks /delete /tn "\Shangxian\LaunchGUI" /f`。
 - 跑 `npm run tauri dev` 或 `cargo test -p app` 前，先退出托盘里的正式版「上线助手」。
 - 开发模式读写的是本机真实数据目录（`%LOCALAPPDATA%\Shangxian`，或旧的 `%APPDATA%\Shangxian`；便携版是 exe 旁的 `data\`）。
   想隔离，就用绝对路径的 `SHANGXIAN_DATA_DIR` 起开发版：

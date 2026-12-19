@@ -13,8 +13,8 @@ use shangxian_core::guardian::{
 use shangxian_core::import::ImportSuggestion;
 use shangxian_core::local_ports::{LocalPort, list_listening};
 use shangxian_core::log::{
-    TAG_CONFIG, TAG_CRASH, TAG_GUARD, TAG_NOTIFY, TAG_POWER, TAG_START, TAG_TUNNEL, log_error,
-    log_info, log_warn,
+    TAG_CONFIG, TAG_CRASH, TAG_GUARD, TAG_NOTIFY, TAG_POWER, TAG_SESSION, TAG_START, TAG_TASK,
+    TAG_TUNNEL, log_error, log_info, log_warn,
 };
 use shangxian_core::nginx::NginxSnippet;
 use shangxian_core::proc_detail::LaunchInfo;
@@ -31,16 +31,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 mod ctl;
+mod elevate;
 mod logging;
 mod mainwindow;
+mod mode;
 mod notify;
 mod power;
 mod recovery;
+mod shutdown;
 mod singleton;
+mod taskschd;
 mod titlebar;
 
 /// 给界面的一次完整快照（v2：多了 `app`）。
-#[derive(serde::Serialize)]
+///
+/// 客户端模式下这份快照是**问核心要来的**（D6 §4.2），所以要能反序列化。
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
     app: AppView,
@@ -52,7 +58,7 @@ struct Snapshot {
 }
 
 /// 应用自己的状态（D2 §6.1 冻结）。
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AppView {
     snapshot_version: u32,
@@ -286,7 +292,8 @@ macro_rules! ctl_sync {
         #[tauri::command]
         fn $name(state: State<'_, AppState> $(, $arg: $ty)*) -> Result<serde_json::Value, String> {
             let params = ctl_params!($($key => $arg),*);
-            ctl::dispatch(&state.ctx, $method, &params)
+            // 走 call 而不是 dispatch：客户端模式下这条会转发给常驻核心（D6 §4.2）
+            ctl::call(&state.ctx, $method, &params)
         }
     };
 }
@@ -297,7 +304,7 @@ macro_rules! ctl_async {
         async fn $name(state: State<'_, AppState> $(, $arg: $ty)*) -> Result<serde_json::Value, String> {
             let ctx = state.ctx.clone();
             let params = ctl_params!($($key => $arg),*);
-            tauri::async_runtime::spawn_blocking(move || ctl::dispatch(&ctx, $method, &params))
+            tauri::async_runtime::spawn_blocking(move || ctl::call(&ctx, $method, &params))
                 .await
                 .map_err(|e| format!("内部错误：{e}"))?
         }
@@ -307,6 +314,12 @@ macro_rules! ctl_async {
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> Result<Snapshot, String> {
     let ctx = &state.ctx;
+    // 客户端模式：状态全部问核心要（它才是那个在建隧道、拉起服务的进程），
+    // 用界面自己那份缓存会显示过时数据（D6 §4.2）。
+    if ctx.mode == mode::AppMode::Client {
+        let value = ctl::call(ctx, "status", &serde_json::json!({}))?;
+        return serde_json::from_value(value).map_err(|e| format!("核心返回的状态看不懂：{e}"));
+    }
     let app = build_app_view(ctx);
     let g = ctx.lock_guardian()?;
     Ok(Snapshot {
@@ -322,20 +335,25 @@ fn get_snapshot(state: State<'_, AppState>) -> Result<Snapshot, String> {
 /// 新增/编辑一台本机服务。
 #[tauri::command]
 fn save_service(input: ServiceInput, state: State<'_, AppState>) -> Result<String, String> {
-    state.ctx.lock_guardian()?.save_service(input)
+    let params = serde_json::to_value(input).map_err(|e| format!("参数不对：{e}"))?;
+    let value = ctl::call(&state.ctx, "save_service", &params)?;
+    Ok(value
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string())
 }
 
 /// 删除一台本机服务（还有隧道在用时会拒绝；返回可撤销的令牌）。
 #[tauri::command]
 fn remove_service(id: String, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let info = state.ctx.lock_guardian()?.remove_service(&id)?;
-    Ok(ctl::dispatch_delete_result("service", &info))
+    ctl::call(&state.ctx, "remove_service", &serde_json::json!({ "id": id }))
 }
 
 /// 启动一台本机服务。
 #[tauri::command]
 fn service_start(id: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.ctx.lock_guardian()?.start_service(&id)
+    ctl::call(&state.ctx, "service_start", &serde_json::json!({ "id": id })).map(|_| ())
 }
 
 /// 停止一台本机服务。
@@ -349,12 +367,15 @@ async fn service_stop(
     expected_pid: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<StopOutcome, String> {
-    let guardian = state.ctx.guardian.clone();
+    let ctx = state.ctx.clone();
+    let params = serde_json::json!({
+        "id": id,
+        "killForeign": kill_foreign.unwrap_or(false),
+        "expectedPid": expected_pid,
+    });
     tauri::async_runtime::spawn_blocking(move || {
-        guardian
-            .lock()
-            .map_err(|_| "内部状态锁已损坏：请重启应用".to_string())?
-            .stop_service(&id, kill_foreign.unwrap_or(false), expected_pid)
+        let value = ctl::call(&ctx, "service_stop", &params)?;
+        serde_json::from_value(value).map_err(|e| format!("核心返回的结果看不懂：{e}"))
     })
     .await
     .map_err(|e| format!("内部错误：{e}"))?
@@ -382,7 +403,12 @@ fn preview_launch_command(exe: String, args: String) -> String {
 /// 看护开关（进程掉了自动拉起）。
 #[tauri::command]
 fn set_service_watch(id: String, watch: bool, state: State<'_, AppState>) -> Result<(), String> {
-    state.ctx.lock_guardian()?.set_service_watch(&id, watch)
+    ctl::call(
+        &state.ctx,
+        "set_service_watch",
+        &serde_json::json!({ "id": id, "watch": watch }),
+    )
+    .map(|_| ())
 }
 
 /// 开机自启开关。
@@ -392,19 +418,21 @@ fn set_service_autostart(
     autostart: bool,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state
-        .ctx
-        .lock_guardian()?
-        .set_service_autostart(&id, autostart)
+    ctl::call(
+        &state.ctx,
+        "set_service_autostart",
+        &serde_json::json!({ "id": id, "autostart": autostart }),
+    )
+    .map(|_| ())
 }
 
 /// 本机服务自己的输出（程序日志 + 看护记录）。
 #[tauri::command]
 fn get_service_logs(id: String, lines: Option<usize>, state: State<'_, AppState>) -> String {
-    state
-        .ctx
-        .lock_guardian()
-        .map(|g| g.service_log_tail(&id, lines.unwrap_or(200)))
+    let params = serde_json::json!({ "id": id, "lines": lines.unwrap_or(200) });
+    ctl::call(&state.ctx, "get_service_logs", &params)
+        .ok()
+        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
         .unwrap_or_default()
 }
 
@@ -416,32 +444,38 @@ ctl_sync!(restart_service_rotate_logs, "restart_service_rotate_logs", "id" => id
 /// 新建一条隧道。
 #[tauri::command]
 fn add_tunnel(input: NewTunnelInput, state: State<'_, AppState>) -> Result<String, String> {
-    state.ctx.lock_guardian()?.add_tunnel(input)
+    let params = serde_json::to_value(input).map_err(|e| format!("参数不对：{e}"))?;
+    let value = ctl::call(&state.ctx, "add_tunnel", &params)?;
+    Ok(value
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string())
 }
 
 /// 编辑一条隧道。
 #[tauri::command]
 fn update_tunnel(input: UpdateTunnelInput, state: State<'_, AppState>) -> Result<(), String> {
-    state.ctx.lock_guardian()?.update_tunnel(input)
+    let params = serde_json::to_value(input).map_err(|e| format!("参数不对：{e}"))?;
+    ctl::call(&state.ctx, "update_tunnel", &params).map(|_| ())
 }
 
 /// 停止并删除一条隧道（返回可撤销的令牌）。
 #[tauri::command]
 fn remove_tunnel(id: String, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let info = state.ctx.lock_guardian()?.remove_tunnel(&id)?;
-    Ok(ctl::dispatch_delete_result("tunnel", &info))
+    ctl::call(&state.ctx, "remove_tunnel", &serde_json::json!({ "id": id }))
 }
 
 /// 开始发布。
 #[tauri::command]
 fn tunnel_start(id: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.ctx.lock_guardian()?.set_enabled(&id, true)
+    ctl::call(&state.ctx, "tunnel_start", &serde_json::json!({ "id": id })).map(|_| ())
 }
 
 /// 暂停发布。
 #[tauri::command]
 fn tunnel_stop(id: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.ctx.lock_guardian()?.set_enabled(&id, false)
+    ctl::call(&state.ctx, "tunnel_stop", &serde_json::json!({ "id": id })).map(|_| ())
 }
 
 // 清掉这台服务器的 SSH 指纹记录（服务器重装/换机器后连不上时用）。
@@ -462,6 +496,21 @@ async fn setup_passwordless(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let ctx = state.ctx.clone();
+    // 客户端模式：这件事得由核心做——密钥、连接、写回配置都是它的东西（D6 §4.2）。
+    if ctx.mode == mode::AppMode::Client {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let params = serde_json::json!({ "serverId": server_id, "password": password });
+            let value = ctl::call(&ctx, "setup_passwordless", &params)?;
+            Ok(value
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("配置完成。")
+                .to_string())
+        })
+        .await
+        .map_err(|e| format!("内部错误：{e}"))?;
+    }
+
     let guardian = ctx.guardian.clone();
     let key_path = shangxian_core::config::key_path_for(&default_data_dir(), &server_id);
 
@@ -490,16 +539,20 @@ async fn setup_passwordless(
 /// 掉线通知开关。
 #[tauri::command]
 fn get_notify_enabled(state: State<'_, AppState>) -> bool {
-    state
-        .ctx
-        .lock_guardian()
-        .map(|g| g.notify_enabled())
+    ctl::call(&state.ctx, "get_notify_enabled", &serde_json::json!({}))
+        .ok()
+        .and_then(|v| v.get("enabled").and_then(|e| e.as_bool()))
         .unwrap_or(true)
 }
 
 #[tauri::command]
 fn set_notify_enabled(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
-    state.ctx.lock_guardian()?.set_notify_enabled(enabled)
+    ctl::call(
+        &state.ctx,
+        "set_notify_enabled",
+        &serde_json::json!({ "enabled": enabled }),
+    )
+    .map(|_| ())
 }
 
 // 免打扰时段（读）。
@@ -525,27 +578,6 @@ fn send_test_notification(app: &tauri::AppHandle) -> Result<(), String> {
     }
 }
 
-/// 托盘「退出并停止全部本地服务」的结果提示。
-///
-/// release 版没有控制台，`eprintln` 用户看不到；走统一的 `send_toast`
-/// （发不出去时它自己会写 app.log + 给界面发 sys-notice）。
-fn notify_exit_stop_result(app: &tauri::AppHandle, stopped: usize, remaining: usize) {
-    let body = if remaining == 0 {
-        if stopped == 0 {
-            "没有运行中的本机服务需要停止。".to_string()
-        } else {
-            format!("已停止 {stopped} 个本机服务。")
-        }
-    } else if stopped == 0 {
-        format!("{remaining} 个本机服务未能停止（可能是脚本启动的服务，需要手动处理）。")
-    } else {
-        format!(
-            "已停止 {stopped} 个本机服务；{remaining} 个未能停止（可能是脚本启动的服务，需要手动处理）。"
-        )
-    };
-    notify::send_toast(app, "上线助手", &body);
-}
-
 /// 扫描现有启动脚本，返回导入建议。
 #[tauri::command]
 fn scan_imports() -> Vec<ImportSuggestion> {
@@ -558,23 +590,33 @@ fn import_services(
     items: Vec<ImportSuggestion>,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
-    state.ctx.lock_guardian()?.import_services(items)
+    let value = ctl::call(&state.ctx, "import_services", &serde_json::json!({ "items": items }))?;
+    Ok(value
+        .get("imported")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize)
 }
 
 /// 读服务日志尾部。
 #[tauri::command]
 fn get_logs(id: String, lines: Option<usize>, state: State<'_, AppState>) -> String {
-    state
-        .ctx
-        .lock_guardian()
-        .map(|g| g.log_tail(&id, lines.unwrap_or(200)))
+    let params = serde_json::json!({ "id": id, "lines": lines.unwrap_or(200) });
+    ctl::call(&state.ctx, "get_logs", &params)
+        .ok()
+        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
         .unwrap_or_default()
 }
 
 /// 新增/编辑服务器。
 #[tauri::command]
 fn save_server(input: ServerInput, state: State<'_, AppState>) -> Result<String, String> {
-    state.ctx.lock_guardian()?.save_server(input)
+    let params = serde_json::to_value(input).map_err(|e| format!("参数不对：{e}"))?;
+    let value = ctl::call(&state.ctx, "save_server", &params)?;
+    Ok(value
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string())
 }
 
 /// 删除服务器（还有服务挂着时会拒绝；返回可撤销的令牌）。
@@ -613,10 +655,14 @@ async fn test_server(
         .or(id)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "缺少参数 serverId（指定要测试的服务器 id）".to_string())?;
-    let guardian = state.ctx.guardian.clone();
+    let ctx = state.ctx.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let conn = server_conn(&guardian, &server_id)?;
-        run_server_test(&conn)
+        let value = ctl::call(&ctx, "test_server", &serde_json::json!({ "serverId": server_id }))?;
+        Ok(value
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("连接正常。")
+            .to_string())
     })
     .await
     .map_err(|e| format!("内部错误：{e}"))?
@@ -625,7 +671,8 @@ async fn test_server(
 /// 生成服务的 nginx 配置片段（人工应用到面板）。
 #[tauri::command]
 fn get_nginx_snippet(id: String, state: State<'_, AppState>) -> Result<NginxSnippet, String> {
-    state.ctx.lock_guardian()?.nginx_snippet(&id)
+    let value = ctl::call(&state.ctx, "get_nginx_snippet", &serde_json::json!({ "id": id }))?;
+    serde_json::from_value(value).map_err(|e| format!("核心返回的配置片段看不懂：{e}"))
 }
 
 /// 核对云端 nginx 上这条隧道的实际访问保护（走 SSH 只读读配置，不改服务器）。
@@ -907,24 +954,26 @@ fn open_data_dir() -> Result<(), String> {
     Ok(())
 }
 
-/// 是否已设置开机自启（HKCU Run 键，用户级、无需管理员）。
+/// 是否已设好开机自启：**看计划任务**（D6 §3.10 新语义）。
+///
+/// 还得核对任务里指的 exe 和当前程序是不是同一个：换目录重装后任务还在但指向旧路径，
+/// 那时开关显示「开」却是假的（修一下的办法就是关再开一次，或点一次开）。
 pub(crate) fn autostart_enabled() -> bool {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("reg")
-        .args([
-            "query",
-            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-            "/v",
-            "Shangxian",
-        ])
-        .creation_flags(0x0800_0000)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let st = taskschd::status();
+    if st.stale_path() {
+        log_warn(
+            TAG_TASK,
+            &format!(
+                "开机自启指向的程序不是当前这个（任务里是 {}），需要重新开启一次",
+                st.exe.as_deref().unwrap_or("未知")
+            ),
+        );
+    }
+    st.installed && st.path_matches_current
 }
 
-/// 设置/取消开机自启（写 HKCU Run 键；登录后带 --hidden 静默进托盘）。
-pub(crate) fn apply_autostart(enabled: bool) -> Result<(), String> {
+/// 写/删 HKCU Run 键（登录时拉起桌面壳；用户级、不需要管理员）。
+fn apply_run_key(enabled: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let output = if enabled {
         let exe = std::env::current_exe().map_err(|e| format!("找不到程序路径：{e}"))?;
@@ -968,6 +1017,46 @@ pub(crate) fn apply_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
+/// 开机自启开关的新语义（D6 §3.10）：
+///
+/// | 开关 | HKCU Run（登录时拉壳） | 计划任务（开机时拉核心） |
+/// |---|---|---|
+/// | 开 | 写 | 建（需要一次管理员授权） |
+/// | 关 | 删 | 删（需要一次管理员授权） |
+///
+/// 计划任务与配置**解耦**：删任务不碰 `config.json`，开关来回切不丢隧道。
+pub(crate) fn apply_autostart(enabled: bool, data_dir: &std::path::Path) -> Result<(), String> {
+    // 先写 Run 键（不需要管理员，失败就直接给人话）
+    apply_run_key(enabled)?;
+
+    let me = taskschd::current_user_id();
+    let flag = if enabled {
+        mode::INSTALL_TASK_FLAG
+    } else {
+        mode::UNINSTALL_TASK_FLAG
+    };
+    let args = vec![
+        flag.to_string(),
+        mode::EXPECT_USER_FLAG.to_string(),
+        format!("\"{me}\""),
+    ];
+
+    match elevate::run_elevated(&args, data_dir) {
+        Ok(outcome) if outcome.ok => {
+            log_info(TAG_TASK, &outcome.message);
+            Ok(())
+        }
+        Ok(outcome) => {
+            log_warn(TAG_TASK, &outcome.message);
+            Err(outcome.message)
+        }
+        Err(e) => {
+            log_warn(TAG_TASK, &e);
+            Err(e)
+        }
+    }
+}
+
 /// 界面调用的两个薄壳，真正干活的是上面两个函数（命令行也走同一份）。
 #[tauri::command]
 fn get_autostart() -> bool {
@@ -975,8 +1064,8 @@ fn get_autostart() -> bool {
 }
 
 #[tauri::command]
-fn set_autostart(enabled: bool) -> Result<(), String> {
-    apply_autostart(enabled)
+fn set_autostart(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    apply_autostart(enabled, &state.ctx.data_dir)
 }
 
 // ============================================================
@@ -987,6 +1076,10 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
 fn fatal_dialog(message: &str) {
     eprintln!("[启动] {message}");
     let _ = log_error(TAG_START, message);
+    // 常驻核心里禁止阻塞弹框：会话 0 没人点，一点就挂死（D6 §3.4 第 4 条）。
+    if !mode::can_show_dialogs() {
+        return;
+    }
     let text_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
     let caption_w: Vec<u16> = "上线助手"
         .encode_utf16()
@@ -1002,8 +1095,190 @@ fn fatal_dialog(message: &str) {
     }
 }
 
+/// 核心与界面的版本能不能搭（D6 §4.4）：比 `主.次`，不一样就只读。
+///
+/// 空字符串（老核心没写版本）当不兼容——宁可只读，也别发个它不认识的方法过去。
+fn version_compatible(core: &str, mine: &str) -> bool {
+    let key = |v: &str| -> String {
+        v.split('.')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    !core.is_empty() && key(core) == key(mine)
+}
+
+/// 客户端模式：把「你不在的时候核心攒下的通知」汇总成一条 toast 补报一次（D6 §3.6）。
+///
+/// 取完就推水位（`consume`），所以同一条不会弹第二次。
+fn report_pending_notices(ctx: &ctl::Ctx, app: &tauri::AppHandle) {
+    let value = match ctl::call(ctx, "get_pending_notices", &serde_json::json!({ "consume": true })) {
+        Ok(v) => v,
+        Err(e) => {
+            log_warn(TAG_NOTIFY, &format!("取「未登录期间的通知」失败：{e}"));
+            return;
+        }
+    };
+    let items = value
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if items.is_empty() {
+        return;
+    }
+    let texts: Vec<String> = items
+        .iter()
+        .filter_map(|i| i.get("text").and_then(|t| t.as_str()).map(str::to_string))
+        .collect();
+    if texts.is_empty() {
+        return;
+    }
+    let body = if texts.len() == 1 {
+        texts[0].clone()
+    } else {
+        format!("你不在的时候：{}", texts.join("；"))
+    };
+    log_info(
+        TAG_NOTIFY,
+        &format!("补报 {} 条未登录期间的通知", texts.len()),
+    );
+    notify::send_toast(app, "上线助手", &body);
+}
+
+/// 执行一个「干完就退」的计划任务动作，返回进程退出码（D6 §4.1）。
+///
+/// 这些动作多半跑在**提权进程**里（`ShellExecuteExW(runas)` 拉起，见 [`elevate`]）：
+/// - 先核对身份：UAC 框里如果输了另一个管理员账号，绝不按别人的身份建任务；
+/// - 结论写进数据目录的 JSON（GUI 程序没有 stdout，不能靠打印）。
+fn run_task_action(
+    action: mode::TaskAction,
+    expect_user: Option<&str>,
+    data_dir: &std::path::Path,
+) -> i32 {
+    use mode::TaskAction;
+
+    let me = taskschd::current_user_id();
+    let action_name = match action {
+        TaskAction::Install => "install",
+        TaskAction::Uninstall => "uninstall",
+        TaskAction::Status => "status",
+    };
+
+    if let Some(want) = expect_user {
+        if !want.eq_ignore_ascii_case(&me) {
+            let message = format!(
+                "授权时用的账号是 {me}，和要设置自启的账号 {want} 不是同一个：已中止，什么都没改。"
+            );
+            log_warn(TAG_TASK, &message);
+            taskschd::write_outcome(
+                data_dir,
+                &taskschd::TaskOutcome::new(action_name, false, message),
+            );
+            return 1;
+        }
+    }
+
+    match action {
+        TaskAction::Status => {
+            let st = taskschd::status();
+            let text = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+            println!("{text}"); // 开发模式看得见；release 是 GUI 程序，没有 stdout
+            let _ = std::fs::create_dir_all(data_dir);
+            let _ = std::fs::write(taskschd::status_path(data_dir), &text);
+            log_info(
+                TAG_TASK,
+                &format!(
+                    "计划任务状态：{}",
+                    if st.installed { "已安装" } else { "未安装" }
+                ),
+            );
+            0
+        }
+        TaskAction::Install => {
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    let message = format!("找不到程序自己的路径：{e}");
+                    log_error(TAG_TASK, &message);
+                    taskschd::write_outcome(
+                        data_dir,
+                        &taskschd::TaskOutcome::new(action_name, false, message),
+                    );
+                    return 1;
+                }
+            };
+            let plan = taskschd::plan(&exe, &me);
+            match taskschd::install(&plan) {
+                Ok(()) => {
+                    let message = format!(
+                        "开机自动启动已开启：不用登录 Windows，开机 {} 秒后也会自动连上。",
+                        taskschd::BOOT_DELAY_SECS
+                    );
+                    log_info(TAG_TASK, &message);
+                    taskschd::write_outcome(
+                        data_dir,
+                        &taskschd::TaskOutcome::new(action_name, true, message),
+                    );
+                    0
+                }
+                Err(e) => {
+                    log_warn(TAG_TASK, &e);
+                    taskschd::write_outcome(
+                        data_dir,
+                        &taskschd::TaskOutcome::new(action_name, false, e),
+                    );
+                    1
+                }
+            }
+        }
+        TaskAction::Uninstall => match taskschd::remove() {
+            Ok(()) => {
+                let message =
+                    "开机自动启动已关闭：以后要等你登录 Windows，隧道才会连上。".to_string();
+                log_info(TAG_TASK, &message);
+                taskschd::write_outcome(
+                    data_dir,
+                    &taskschd::TaskOutcome::new(action_name, true, message),
+                );
+                0
+            }
+            Err(e) => {
+                log_warn(TAG_TASK, &e);
+                taskschd::write_outcome(
+                    data_dir,
+                    &taskschd::TaskOutcome::new(action_name, false, e),
+                );
+                1
+            }
+        },
+    }
+}
+
 /// 退出前的收尾：事件、落盘、删通行证、注销系统回调。
-fn on_exit(ctx: &ctl::Ctx) {
+///
+/// 文件所有权（D6 §3.7）：这些文件归「正在跑看护的那个进程」。
+/// 客户端模式下的壳只是看客，碰一下就会让 `cli.exe` 失联、把核心刚存的状态覆盖掉。
+fn on_exit(ctx: &ctl::Ctx, mode: mode::AppMode) {
+    if mode == mode::AppMode::Client {
+        // 不碰 state.json / ctl.json / 电源回调：那些是核心的。
+        // 也不停隧道：发布与看护归核心，壳退出不能把用户正在用的公网入口断掉。
+        log_info(TAG_START, "窗口已退出（发布与看护继续由核心负责）");
+        return;
+    }
+    // 退出前先把隧道停掉，而不是等进程结束时由作业对象硬杀：
+    // 进程还活着时 ssh 才能把断开消息发出去，服务器才会立刻释放云端端口。
+    // 真机踩过：直接退出后旧会话把 13041 占了两天半，新隧道一律绑不上。
+    let stopped = ctx
+        .lock_guardian()
+        .map(|mut g| g.stop_tunnels_for_shutdown())
+        .unwrap_or(0);
+    if stopped > 0 {
+        log_info(
+            TAG_TUNNEL,
+            &format!("退出前已停止 {stopped} 条隧道，让服务器及时释放云端端口"),
+        );
+    }
     ctx.events.append(EventLine::new(
         "app",
         "info",
@@ -1024,31 +1299,94 @@ fn setup(
     logging_error: Option<String>,
     registration_error: Option<String>,
     recovery_paused: bool,
-    recovered: bool,
-    hidden: bool,
-    test_notify: bool,
+    args: mode::StartArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let daemon = args.mode == mode::AppMode::Daemon;
+    let recovered = args.recovered;
+    let hidden = args.hidden;
+    let test_notify = args.test_notify;
+    if daemon && test_notify {
+        log_warn(
+            TAG_START,
+            "--test-notify 在常驻核心模式下无效：会话 0 里弹不出通知",
+        );
+    }
+
+    // ① 定身份（D6 §3.4）：桌面壳先问一句「核心在不在」。
+    //    在跑 → 客户端模式：不碰看护锁，所有命令转发给它；
+    //    没在跑 → 内嵌模式：自己拿锁、自己看护，和以前一模一样。
+    let mut eff_mode = args.mode;
+    let mut handshake_warning: Option<String> = None;
+    if !daemon {
+        if let Some(info) = shangxian_core::ctl::app_running(&data_dir) {
+            eff_mode = mode::AppMode::Client;
+            mode::mark(eff_mode);
+            log_info(
+                TAG_START,
+                &format!(
+                    "客户端模式：常驻核心在跑（进程号 {}，版本 v{}），看护与发布归它管",
+                    info.pid, info.app_version
+                ),
+            );
+            // 版本握手（D6 §4.4）：主版本不一致就只读降级——新界面遇上老核心时，
+            // 有些方法老核心根本不认识，不如先说清「只能看」。
+            let mine = env!("CARGO_PKG_VERSION");
+            if !version_compatible(&info.app_version, mine) {
+                handshake_warning = Some(format!(
+                    "核心版本（v{}）和界面（v{}）不一致：现在只能查看状态，改设置请等核心更新后重开应用。",
+                    info.app_version, mine
+                ));
+            }
+        }
+    }
+    let client = eff_mode == mode::AppMode::Client;
+
     // ② 单实例 / 多会话守卫。
     // 放在这里（而不是进程最前面）是故意的：同一个会话里再点一次图标时，
     // single-instance 插件（最先注册的插件）已经先在它的 setup 里接管了——
     // 把新实例的命令行转给老实例（唤起主窗口），新实例自己退出，走不到这里。
     // 能走到这里的「已在运行」基本都是另一个 Windows 会话的重复启动，弹提示并退出。
     // 拿到的锁凭据存进应用状态，活到进程结束，中途不释放。
-    match singleton::acquire(&data_dir) {
-        singleton::Singleton::Acquired(token) => {
-            app.manage(token);
-        }
-        singleton::Singleton::AlreadyRunning { other_session } => {
-            if other_session {
-                singleton::show_already_running_dialog();
-            } else {
-                singleton::show_same_session_dialog();
+    // 客户端模式不需要锁：看护在核心那边，界面只是问它问题。
+    if daemon {
+        // 核心走「拿不到就是不许跑」的入口（D6 §3.4）：两个看护会抢同一个本机端口、
+        // 抢着拉起同一批服务。别人已经在跑不算故障，所以用 0 退出，别让计划任务记成失败。
+        match singleton::acquire_guardian(&data_dir) {
+            Some(token) => {
+                app.manage(token);
             }
-            std::process::exit(1);
+            None => {
+                log_warn(
+                    TAG_SESSION,
+                    "看护锁已被占：本次不启动常驻核心（已有核心或桌面壳在跑）",
+                );
+                std::process::exit(0);
+            }
+        }
+    } else if !client {
+        match singleton::acquire(&data_dir) {
+            singleton::Singleton::Acquired(token) => {
+                app.manage(token);
+            }
+            singleton::Singleton::BlockedByHolder { other_session } => {
+                if other_session {
+                    singleton::show_already_running_dialog();
+                } else {
+                    singleton::show_same_session_dialog();
+                }
+                std::process::exit(1);
+            }
         }
     }
 
-    log_info(TAG_START, "应用已启动");
+    log_info(
+        TAG_START,
+        if daemon {
+            "常驻核心已启动"
+        } else {
+            "应用已启动"
+        },
+    );
 
     // ---------- 运行状态 / 事件日志 ----------
     // 先建 state / events：读配置的迁移、归一化、读坏、降级都要能立刻记事件（D2 §16）。
@@ -1137,11 +1475,16 @@ fn setup(
         started_at: shangxian_core::state::now_ms(),
         job_guard_ok: job_guard_ok(),
         job_guard_error: job_guard_error(),
+        mode: eff_mode,
     };
     app.manage(AppState { ctx: ctx.clone() });
 
     if let Some(message) = config_warning {
         report_config_error(app.handle(), &message);
+    }
+    if let Some(message) = handshake_warning {
+        // 版本握手不一致：界面能看不能改（D6 §4.4）
+        sys_notice(app.handle(), "warn", &message, true);
     }
     if let Some(e) = logging_error {
         sys_notice(app.handle(), "warn", &e, false);
@@ -1165,7 +1508,18 @@ fn setup(
     }
 
     // ---------- 控制通道 ----------
-    ctl::spawn(ctx.clone());
+    // 客户端模式不建自己的通道：`ctl.json` 归核心（D6 §3.7，壳碰了会让 cli.exe 失联）。
+    if !client {
+        ctl::spawn(ctx.clone());
+    }
+
+    // ---------- 关机钩子 ----------
+    // 系统关机前先把隧道断开：不然那条 TCP 来不及正常关闭，服务器上会留一个占着
+    // 远端端口的死会话（下次开机就绑不上，实测能挂两天半）。
+    // 客户端模式下隧道归核心，钩子也是它的。
+    if !client {
+        shutdown::install(app.handle());
+    }
 
     // 自动漂移复检已下线（用户要求轻量）：云端核对只保留手动「检查云端」。
 
@@ -1174,6 +1528,10 @@ fn setup(
         let ctx = ctx.clone();
         let handle = app.handle().clone();
         std::thread::spawn(move || {
+            // 客户端模式：看护在核心那边跑，界面不碰（D6 §3.7）
+            if client {
+                return;
+            }
             // 网卡例行参数变更也会被认成「网络恢复」，提示容易泛滥：
             // NetworkChanged 仅在确实有隧道需要重连（affected > 0）时弹，
             // 且同一条文案 60 秒内最多弹一次；冷却期内只记日志。
@@ -1238,6 +1596,10 @@ fn setup(
     {
         let state = state.clone();
         std::thread::spawn(move || {
+            // 客户端模式：`state.json` 是核心的，壳不许写（D6 §3.7）
+            if client {
+                return;
+            }
             let mut last_rollover = shangxian_core::state::now_ms();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
@@ -1252,51 +1614,102 @@ fn setup(
     }
 
     // ---------- 通知线程 ----------
-    notify::spawn_guard(guardian.clone(), app.handle().clone());
-    if let Err(e) = notify::install_click_handler(app.handle()) {
-        log_warn(TAG_NOTIFY, &e);
+    // 核心运行时，判定与去重都在核心，壳只负责把「你不在的时候发生了什么」补报一次（D6 §3.6）。
+    if client {
+        let ctx = ctx.clone();
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            // 等窗口建好再补报，免得通知没地方弹
+            std::thread::sleep(Duration::from_secs(3));
+            report_pending_notices(&ctx, &handle);
+        });
+    } else {
+        notify::spawn_guard(guardian.clone(), app.handle().clone(), data_dir.clone());
+        if let Err(e) = notify::install_click_handler(app.handle()) {
+            log_warn(TAG_NOTIFY, &e);
+        }
     }
 
     // ---------- 电源 / 网络回调 ----------
     // 注册成功时 install() 自己会记一条「已注册」；这里只管失败提示，不重复记。
-    if let Err(e) = power::install() {
-        sys_notice(app.handle(), "warn", &e, false);
+    // 客户端模式不注册：同一种回调注册两次会让唤醒后重复重连（归核心管）。
+    if !client {
+        if let Err(e) = power::install() {
+            sys_notice(app.handle(), "warn", &e, false);
+        }
     }
 
     // ---------- 启动 30 秒后静默检查更新 ----------
-    ctl::spawn_update_guard(ctx.clone(), app.handle().clone());
+    if !client {
+        ctl::spawn_update_guard(ctx.clone(), app.handle().clone());
+    }
+
+    if daemon {
+        // 常驻核心没有托盘、没有窗口：看护轮询、状态落盘、控制通道、电源回调、
+        // 关机钩子上面都已经起好了，到这里就可以收工（D6 §5）。
+        if recovery_paused {
+            log_warn(TAG_CRASH, "常驻核心刚才连续崩溃，已暂停崩溃自动恢复");
+        }
+        log_info(
+            TAG_START,
+            "常驻核心已就绪：无窗口、无托盘，只跑看护与控制通道",
+        );
+        return Ok(());
+    }
 
     // ---------- 托盘：图标 + 右键菜单 ----------
+    // 文案按身份走（D6 §3.8）：客户端模式下「退出」不再等于「停止发布」——
+    // 发布是核心在管，关窗口不影响它。
+    let quit_label = if client {
+        "退出窗口（发布继续）"
+    } else {
+        "退出（会停止发布）"
+    };
+    let quit_stop_label = if client {
+        "停止发布（连核心一起停）"
+    } else {
+        "退出并停止全部本机服务"
+    };
     let show_item = MenuItemBuilder::with_id("show", "打开主界面").build(app)?;
-    let quit_stop_item =
-        MenuItemBuilder::with_id("quit_stop_services", "退出并停止全部本机服务").build(app)?;
-    let quit_item = MenuItemBuilder::with_id("quit", "退出（会停止发布）").build(app)?;
-    let menu = MenuBuilder::new(app)
-        .items(&[&show_item, &quit_stop_item, &quit_item])
-        .build()?;
+    let quit_item = MenuItemBuilder::with_id("quit", quit_label).build(app)?;
+    // 受管模式不再提供「退出并停止全部本机服务」：那一项会把用户正在用的本地程序一起关掉。
+    // 客户端模式下它是停掉常驻核心的唯一入口，保留。
+    let quit_stop_item = if client {
+        Some(MenuItemBuilder::with_id("quit_stop_services", quit_stop_label).build(app)?)
+    } else {
+        None
+    };
+    let mut menu_builder = MenuBuilder::new(app).items(&[&show_item]);
+    if let Some(item) = &quit_stop_item {
+        menu_builder = menu_builder.items(&[item]);
+    }
+    let menu = menu_builder.items(&[&quit_item]).build()?;
 
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("上线助手")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
+        .on_menu_event(move |app, event| match event.id().as_ref() {
             "show" => mainwindow::show_or_create(app),
-            // 有隧道开着发布时先问一句：退出 = 发布停掉、公网访问中断
+            // 有隧道开着发布时先问一句：退出 = 发布停掉、公网访问中断。
+            // 客户端模式下不用问：关的是窗口，核心还在发布。
             "quit" => {
-                if confirm_quit_with_publishing(app) {
+                if client || confirm_quit_with_publishing(app) {
                     app.exit(0);
                 }
             }
-            // 先把应用启动/认领的本地服务停掉，再退出
+            // 先把应用启动/认领的本地服务停掉，再退出。
+            // 客户端模式下属不到本地服务，改成让核心去停（D6 §3.8）。
             "quit_stop_services" => {
-                let state = app.state::<AppState>();
-                let (stopped, remaining) = state
-                    .ctx
-                    .lock_guardian()
-                    .map(|mut g| g.stop_all_for_exit())
-                    .unwrap_or((0, 0));
-                notify_exit_stop_result(app, stopped, remaining);
-                app.exit(0);
+                if client {
+                    let ctx = app.state::<AppState>().ctx.clone();
+                    match ctl::call(&ctx, "stop_all", &serde_json::json!({})) {
+                        Ok(_) => log_info(TAG_TUNNEL, "已让核心停止全部发布与本机服务"),
+                        Err(e) => log_warn(TAG_TUNNEL, &format!("让核心停止发布失败：{e}")),
+                    }
+                    app.exit(0);
+                    return;
+                }
             }
             _ => {}
         })
@@ -1466,10 +1879,24 @@ pub fn run() {
     let logging_error = logging::init(&data_dir).err();
 
     // ④ 崩溃自恢复：进程一开始就注册（启动阶段崩也能被 WER 接住）
-    let args: Vec<String> = std::env::args().collect();
-    let recovered = args.iter().any(|a| a == recovery::RECOVER_FLAG);
-    let hidden = args.iter().any(|a| a == "--hidden");
-    let test_notify = args.iter().any(|a| a == "--test-notify");
+    let raw_args: Vec<String> = std::env::args().collect();
+    let args = mode::parse(raw_args.iter().cloned());
+    // 先定身份再干别的：弹框、托盘、通知、崩溃恢复的命令行都要看它（D6 §3.4）。
+    mode::mark(args.mode);
+    let recovered = args.recovered;
+    if args.mode == mode::AppMode::Daemon && args.hidden {
+        log_warn(
+            TAG_START,
+            "同时给了 --daemon 和 --hidden：按常驻核心跑（不开窗，而不是「隐藏窗口」）",
+        );
+    }
+    // 计划任务动作（--install-task / --uninstall-task / --task-status）：干完就退。
+    // 不能走后面的界面路径：这几个动作会从提权子进程里跑（D6 §4.1），
+    // 那个进程没窗口、也不该注册崩溃自恢复。
+    if let Some(action) = args.task_action {
+        let code = run_task_action(action, args.expect_user.as_deref(), &data_dir);
+        std::process::exit(code);
+    }
 
     let mut registration_error = None;
     if let Err(e) = recovery::install(true) {
@@ -1496,7 +1923,7 @@ pub fn run() {
 
     // 调试自测：--crash-test 5 秒后强退（release 构建里不存在）。
     #[cfg(debug_assertions)]
-    if args.iter().any(|a| a == "--crash-test") {
+    if raw_args.iter().any(|a| a == "--crash-test") {
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(5));
             std::process::abort();
@@ -1507,17 +1934,24 @@ pub fn run() {
     // setup 闭包会拿走 data_dir，这份留着给“起不来”时的收尾用。
     let exit_data_dir = data_dir.clone();
 
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if args.iter().any(|a| a == "--test-notify") {
+    // 常驻核心不注册单实例插件：那个插件的回调专门用来「把命令行转给老实例、唤起窗口」，
+    // 而会话 0 里既没窗口可建、也没人看得见（D6 §5）。
+    let mut builder = tauri::Builder::default();
+    if args.mode != mode::AppMode::Daemon {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|a| a == mode::TEST_NOTIFY_FLAG) {
                 let _ = send_test_notification(app);
                 return;
             }
-            if args.iter().any(|a| a == "--hidden") {
+            if args.iter().any(|a| a == mode::HIDDEN_FLAG) {
                 return;
             }
             mainwindow::show_or_create(app);
-        }))
+        }));
+    }
+    // 身份要先拿出来（`args` 会被 setup 闭包拿走；AppMode 是 Copy）。
+    let run_mode = args.mode;
+    let builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
@@ -1527,9 +1961,7 @@ pub fn run() {
                 logging_error.clone(),
                 registration_error.clone(),
                 recovery_paused,
-                recovered,
-                hidden,
-                test_notify,
+                args,
             )
         })
         .on_page_load(|webview, payload| {
@@ -1641,7 +2073,7 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 if let Some(state) = handle.try_state::<AppState>() {
-                    on_exit(&state.ctx);
+                    on_exit(&state.ctx, run_mode);
                 }
             }
             _ => {}

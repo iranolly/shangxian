@@ -311,15 +311,7 @@ export function NewTunnelWizard({
               ))}
             </div>
           </div>
-          {!done && (
-            <p className="modal-sub">
-              {step === 1
-                ? "第 1 步，共 3 步：选择要发布的本机服务"
-                : step === 2
-                  ? "第 2 步，共 3 步：选择出口服务器"
-                  : "第 3 步，共 3 步：设置访问权限"}
-            </p>
-          )}
+
         </div>
 
         <div className="modal-body">
@@ -414,12 +406,6 @@ export function NewTunnelWizard({
                     <span className="mono">本机 {s.localPort}</span>
                   </label>
                 ))}
-                <p
-                  className="field-hint hint"
-                  title="只会发布选中的服务；该服务未运行时外部（访客）无法访问，创建完成后请到「本机服务」页点击「启动」。"
-                >
-                  服务未运行时，外部（访客）无法访问。
-                </p>
               </div>
             )
           ) : step === 2 ? (

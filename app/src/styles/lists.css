@@ -93,13 +93,6 @@
   color: var(--text-2);
 }
 
-/* 排序下拉在工具条里宽度自适应（app.css 的 .select 默认铺满） */
-.list-toolbar .select {
-  width: auto;
-  max-width: 260px;
-  flex: 0 1 auto;
-}
-
 /* 一行里的徽标多了先换行，别把名字挤没（cards 行结构只有隧道/服务卡片在用） */
 .card-row1 {
   flex-wrap: wrap;

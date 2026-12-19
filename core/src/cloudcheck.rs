@@ -52,7 +52,10 @@ const MAX_TOP_IPS: usize = 5;
 /// 一次云端检查的模式（对应 D3 §11.3 的节组合）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckMode {
-    /// 完整核对：CONF/HTPASSWD/HTTPS/PORT/FILES/NET
+    /// 完整核对：CONF/HTPASSWD/HTTPS/PORT/FILES/NET/ENV
+    /// 带上 ENV 是有意的：云端环境（面板、nginx、libcrypt 认不认 bcrypt）是会变的事实，
+    /// 只从缓存读会一直拿着几个月前的结论（2026-11 就发生过：服务器早换成了系统
+    /// libxcrypt，界面还挂着「不认 bcrypt」）。ENV 探测只跑 ldd / python / nm，只读。
     Full,
     /// 漂移复检（轻量）：CONF/HTPASSWD/HTTPS/PORT
     Drift,
@@ -75,7 +78,7 @@ impl CheckMode {
     /// 这个模式包含的节（顺序即脚本里的输出顺序）。
     pub fn sections(self) -> &'static [&'static str] {
         match self {
-            CheckMode::Full => &["CONF", "HTPASSWD", "HTTPS", "PORT", "FILES", "NET"],
+            CheckMode::Full => &["CONF", "HTPASSWD", "HTTPS", "PORT", "FILES", "NET", "ENV"],
             CheckMode::Drift => &["CONF", "HTPASSWD", "HTTPS", "PORT"],
             CheckMode::Audit => &["CONF", "HTPASSWD", "AUDIT"],
             CheckMode::Env => &["ENV", "FILES"],
@@ -353,7 +356,7 @@ if [ -n "$cert" ]; then
     end=$(LC_ALL=C openssl x509 -enddate -noout -in "$cert" 2>/dev/null | sed 's/^notAfter=//')
     [ -n "$end" ] && echo "CERT_END_RAW=$end"
     end_epoch=$(LC_ALL=C date -d "$end" +%s 2>/dev/null)
-    if [ -n "$end_epoch" ]; then now=$(date +%s); echo "CERT_DAYS_LEFT=$(( (end_epoch - now) / 86400 ))"; fi
+    if [ -n "$end_epoch" ]; then now=$(date +%s); echo "CERT_DAYS_LEFT=$(( (end_epoch - now) / 86400 ))"; [ "$end_epoch" -le "$now" ] && echo "CERT_EXPIRED=1"; fi
     openssl x509 -checkend $((7*86400)) -noout -in "$cert" >/dev/null 2>&1 && echo "CERT_CHECKEND_7=1" || echo "CERT_CHECKEND_7=0"
     openssl x509 -checkend $((30*86400)) -noout -in "$cert" >/dev/null 2>&1 && echo "CERT_CHECKEND_30=1" || echo "CERT_CHECKEND_30=0"
   else
@@ -626,6 +629,8 @@ pub struct HttpsKeys {
     pub ssl_cert_path: Option<String>,
     pub cert_end_raw: Option<String>,
     pub cert_days_left: Option<i64>,
+    /// 服务器上算出来：证书已经真的过期（按到期时间秒数和当前时间比，不是按天数取整）
+    pub cert_expired: bool,
     pub checkend7: Option<bool>,
     pub checkend30: Option<bool>,
     /// 服务器上没装 openssl
@@ -639,6 +644,7 @@ impl HttpsKeys {
         let mut out = HttpsKeys {
             ssl_cert_path: key_str(keys, "SSL_CERT_PATH"),
             cert_end_raw: key_str(keys, "CERT_END_RAW"),
+            cert_expired: key_bool(keys, "CERT_EXPIRED").unwrap_or(false),
             checkend7: key_bool(keys, "CERT_CHECKEND_7"),
             checkend30: key_bool(keys, "CERT_CHECKEND_30"),
             openssl_missing: keys.get("CERT_OPENSSL").map(|v| v.trim()) == Some("0"),
@@ -668,8 +674,11 @@ impl HttpsKeys {
 pub struct HttpsCheck {
     /// 云端有 443 + ssl（listen 443 ssl 或 ssl on;）
     pub enabled: bool,
-    /// 证书剩余天数；None = 没算出来
+    /// 证书剩余天数（按天取整，0 = 不到一天）；None = 没算出来
     pub cert_days: Option<i64>,
+    /// 证书是否已真的过期（按到期时间判断；旧缓存没有这个字段时为 false）
+    #[serde(default)]
+    pub cert_expired: bool,
     /// 80 会跳到 https（301/308 强跳；302/307 也算，但带黄字）
     pub redirect80: bool,
     /// 80 不是只跳转，还能直接打开（有 proxy_pass）
@@ -1432,6 +1441,7 @@ pub fn analyze_https(conf: &str, domain: &str, keys: &HttpsKeys) -> HttpsCheck {
     HttpsCheck {
         enabled,
         cert_days: keys.cert_days_left,
+        cert_expired: keys.cert_expired,
         redirect80,
         plain_open,
         temporary_redirect,
@@ -1531,33 +1541,14 @@ pub fn https_lights(
             ));
         }
     }
-    match https.cert_days {
-        Some(days) if days <= 0 => red.push(LightItem::new(
+    // 证书只在「已过期」时提示：还剩多少天不提醒（用户要求，避免长期黄条打扰）。
+    // 天数 0 = 还剩不到一天，不能当过期；另存 cert_expired 按秒比较，
+    // 负数天数当作过期（兼容没有新字段的旧缓存）。
+    if https.cert_expired || matches!(https.cert_days, Some(days) if days < 0) {
+        red.push(LightItem::new(
             Light::Red,
             "证书已过期，网页会显示警告。请在面板中点击「续签证书」。",
-        )),
-        Some(days) if days <= 7 => red.push(LightItem::new(
-            Light::Red,
-            format!(
-                "证书剩余 {days} 天，即将到期。请在面板中点击「续签证书」；续期用的 /.well-known 那一小块不要删除。"
-            ),
-        )),
-        Some(days) if days <= 30 => yellow.push(LightItem::new(
-            Light::Yellow,
-            format!("证书剩余 {days} 天，请注意。面板通常会自动续期，续期失败会显示红灯。"),
-        )),
-        Some(_) => {}
-        None => match https.checkend30 {
-            Some(true) => green.push(LightItem::new(
-                Light::Green,
-                "证书至少 30 天内有效（具体剩余天数未计算出：服务器 date 命令无法解析该日期格式）。",
-            )),
-            Some(false) => yellow.push(LightItem::new(
-                Light::Yellow,
-                "证书 30 天内到期（可能已过期）。请在面板中查看到期时间。",
-            )),
-            None => {}
-        },
+        ));
     }
     if https.openssl_missing {
         yellow.push(LightItem::new(
@@ -2128,6 +2119,7 @@ LOG|这台机器的日志格式很奇怪
         assert_eq!(extra["https"]["enabled"], serde_json::json!(true));
         assert_eq!(extra["https"]["redirect80"], serde_json::json!(true));
         assert_eq!(extra["https"]["certDays"], serde_json::json!(67));
+        assert_eq!(extra["https"]["certExpired"], serde_json::json!(false));
         assert_eq!(extra["port"]["bound"], serde_json::json!("loopback"));
     }
 
@@ -2262,6 +2254,18 @@ HTPASSWD_YES
         );
         let out = parse_v2(&text, 1);
         assert_eq!(out.https.cert_days_left, Some(9));
+    }
+
+    #[test]
+    fn cert_expired_flag_is_parsed() {
+        let text = format!(
+            "{CHECK_V2_MARKER}\n===SECTION:HTTPS===\nCERT_DAYS_LEFT=0\nCERT_EXPIRED=1\n===END===\n"
+        );
+        let out = parse_v2(&text, 1);
+        assert!(out.https.cert_expired, "CERT_EXPIRED=1 要认出来");
+
+        let none = format!("{CHECK_V2_MARKER}\n===SECTION:HTTPS===\n===END===\n");
+        assert!(!parse_v2(&none, 1).https.cert_expired, "没有标记时不算过期");
     }
 
     #[test]
@@ -2613,6 +2617,7 @@ server {
         let base = HttpsCheck {
             enabled: true,
             cert_days: Some(67),
+            cert_expired: false,
             redirect80: true,
             plain_open: false,
             temporary_redirect: false,
@@ -2652,29 +2657,51 @@ server {
         let lights = https_lights(&plain, false, false, false);
         assert_eq!(lights[0].level, Light::Yellow);
 
-        // 证书过期 / 快到期：红
+        // 证书：只在过期时红；还剩几天不再提示（用户要求 2026-11）
         let mut expired = base.clone();
+        expired.cert_expired = true;
         expired.cert_days = Some(0);
-        assert_eq!(https_lights(&expired, true, true, false)[0].level, Light::Red);
-        expired.cert_days = Some(3);
         let lights = https_lights(&expired, true, true, false);
         assert_eq!(lights[0].level, Light::Red);
-        assert!(lights[0].text.contains("3 天"));
+        assert!(lights[0].text.contains("已过期"));
+        // 旧缓存没有 certExpired 字段：负数天数兜底当作过期
+        expired.cert_expired = false;
+        expired.cert_days = Some(-2);
+        assert_eq!(https_lights(&expired, true, true, false)[0].level, Light::Red);
+        // 还剩不到一天（certDays=0）不算过期，也不提示
+        expired.cert_days = Some(0);
+        assert!(
+            https_lights(&expired, true, true, false)
+                .iter()
+                .all(|l| !l.text.contains("证书")),
+            "还剩不到一天不该提示"
+        );
+        expired.cert_days = Some(3);
+        assert!(
+            https_lights(&expired, true, true, false)
+                .iter()
+                .all(|l| !l.text.contains("证书")),
+            "还剩 3 天不该提示"
+        );
         expired.cert_days = Some(20);
-        let lights = https_lights(&expired, true, true, false);
-        assert_eq!(lights[0].level, Light::Yellow);
+        assert!(
+            https_lights(&expired, true, true, false)
+                .iter()
+                .all(|l| !l.text.contains("证书")),
+            "还剩 20 天不该提示"
+        );
 
-        // 天数算不出来但有 checkend 档位
+        // 天数算不出来时也不按 30 天档位提示
         let mut no_days = base.clone();
         no_days.cert_days = None;
         no_days.checkend30 = Some(true);
         assert!(https_lights(&no_days, true, true, false)
             .iter()
-            .any(|l| l.level == Light::Green));
+            .all(|l| !l.text.contains("证书")));
         no_days.checkend30 = Some(false);
         assert!(https_lights(&no_days, true, true, false)
             .iter()
-            .any(|l| l.level == Light::Yellow));
+            .all(|l| !l.text.contains("证书")));
 
         // 没装 openssl / 证书文件找不到：黄
         let mut missing = base.clone();
@@ -2949,7 +2976,8 @@ server {
                 "full 应包含 {section}：{full}"
             );
         }
-        assert!(!full.contains("===SECTION:ENV==="), "full 不带 ENV");
+        // full 带 ENV：云端环境会变（换过 libcrypt），只读缓存会一直给旧结论
+        assert!(full.contains("===SECTION:ENV==="), "full 应重探一次环境");
         assert!(!full.contains("===SECTION:AUDIT==="), "full 不带 AUDIT");
         assert!(full.contains("===END==="));
         assert!(!full.contains('@'), "占位符都要替换掉");

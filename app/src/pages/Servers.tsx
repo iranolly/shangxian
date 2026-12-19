@@ -4,7 +4,10 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import type { ShellIntent } from "../App";
 import { ConfirmModal } from "../components/ConfirmModal";
+import { SshKeepaliveTip } from "../components/SshKeepaliveTip";
+import { MenuButton } from "../components/card/Menu";
 import { useModalA11y } from "../components/useModalA11y";
+import "../styles/route.css";
 import {
   setupPasswordless,
   type ServerInput,
@@ -33,6 +36,18 @@ type ServerFormInput = ServerInput & { vhostDir: string | null };
 
 /** 列表数据可能已经带上后端新加的 vhostDir；老数据没有就当成没填。 */
 type ServerViewWithDir = ServerView & { vhostDir?: string | null };
+
+/** 密钥文件名：完整路径在鼠标提示里 */
+function keyName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+/** 站点目录只显示最后一段，完整路径放鼠标提示里 */
+function shortDir(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts.length <= 2 ? path : `…/${parts.slice(-2).join("/")}`;
+}
 
 /** 通知定位 / 意图定位：滚到卡片并闪一下（不新增 CSS，用动画闪边框） */
 function focusCard(elementId: string): boolean {
@@ -295,7 +310,6 @@ export function ServersPage({ servers, onChanged, intent, onIntentDone }: Props)
       <header className="page-head">
         <div>
           <h1 className="page-title">云端服务器</h1>
-          <p className="page-sub">长期开启的电脑，把外部访问转发到本机。</p>
         </div>
         <button
           className="btn btn-primary"
@@ -306,10 +320,12 @@ export function ServersPage({ servers, onChanged, intent, onIntentDone }: Props)
         </button>
       </header>
 
+      {/* 服务器端 SSH 保活引导：默认收起，点开有面板法 / 配置法 / 确认生效 */}
+      <SshKeepaliveTip />
+
       {servers.length === 0 ? (
         <div className="empty">
           <p className="empty-title">还没有云端服务器</p>
-          <p className="empty-text">请先添加一台云服务器，才能发布隧道。</p>
           <button
             className="btn btn-primary"
             title="添加一台云端服务器"
@@ -323,38 +339,58 @@ export function ServersPage({ servers, onChanged, intent, onIntentDone }: Props)
           {servers.map((s) => {
             return (
               <article className="card" key={s.id} id={`server-card-${s.id}`}>
-                <div className="server-card">
-                  <div className="server-main">
-                    <div className="server-name">{s.name}</div>
-                    <div className="server-meta">
-                      {s.user}@{s.host}
-                      {s.sshPort !== 22 ? `:${s.sshPort}` : ""}
-                      {s.keyPath ? ` · 密钥 ${s.keyPath}` : " · 默认密钥"}
-                    </div>
-                    <div className="server-meta">
-                      站点目录：{s.vhostDir || "尚未填写（按默认目录查找）"}
-                    </div>
-                  </div>
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    disabled={test[s.id]?.phase === "loading"}
-                    title="测试能否通过 SSH 连接这台服务器"
-                    onClick={() => void testConn(s)}
+                <div className="card-head">
+                  <span className="name" title={s.name}>
+                    {s.name}
+                  </span>
+                  <span className="head-right">
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      disabled={test[s.id]?.phase === "loading"}
+                      title="测试能否通过 SSH 连接这台服务器"
+                      onClick={() => void testConn(s)}
+                    >
+                      {test[s.id]?.phase === "loading" ? "测试中…" : "测试连接"}
+                    </button>
+                    <MenuButton
+                      items={[
+                        { label: "编辑服务器", run: () => openEdit(s) },
+                        {
+                          label: "删除服务器",
+                          run: () => setConfirmDel(s),
+                          danger: true,
+                          dividerBefore: true,
+                        },
+                      ]}
+                    />
+                  </span>
+                </div>
+
+                <div className="server-line">
+                  <span className="chip-mono" title="登录账号和地址">
+                    {s.user}@{s.host}
+                    {s.sshPort !== 22 ? `:${s.sshPort}` : ""}
+                  </span>
+                  <span
+                    className="chip-mono"
+                    title={s.keyPath ? `密钥文件：${s.keyPath}` : "使用系统默认密钥"}
                   >
-                    {test[s.id]?.phase === "loading" ? "测试中…" : "测试连接"}
-                  </button>
-                  <button className="btn btn-ghost btn-sm" onClick={() => openEdit(s)}>
-                    编辑
-                  </button>
-                  <button className="btn btn-ghost btn-sm" onClick={() => setConfirmDel(s)}>
-                    删除
-                  </button>
+                    {s.keyPath ? keyName(s.keyPath) : "默认密钥"}
+                  </span>
+                  <span
+                    className="chip-mono"
+                    title={s.vhostDir ? `站点目录：${s.vhostDir}` : "留空时按默认目录查找"}
+                  >
+                    {s.vhostDir ? shortDir(s.vhostDir) : "站点目录：默认"}
+                  </span>
                 </div>
 
                 <ServerErrorLine serverId={s.id} />
 
                 {test[s.id]?.phase === "ok" && (
-                  <p className="hint">✓ {test[s.id].text}</p>
+                  <div className="card-foot">
+                    <span>✓ {test[s.id].text}</span>
+                  </div>
                 )}
               </article>
             );
@@ -384,9 +420,6 @@ export function ServersPage({ servers, onChanged, intent, onIntentDone }: Props)
             <h2 className="modal-title">
               {editing.id ? "编辑服务器" : "添加服务器"}
             </h2>
-            <p className="modal-sub" title="默认使用 ~/.ssh 中的密钥">
-              密钥留空则使用系统默认密钥。
-            </p>
           </div>
           <div className="modal-body">
             <div className="field">
@@ -459,7 +492,6 @@ export function ServersPage({ servers, onChanged, intent, onIntentDone }: Props)
                   setEditing({ ...editing, vhostDir: e.target.value })
                 }
               />
-              <p className="hint">留空则按默认目录查找。</p>
             </div>
 
             {/* 没有密钥也能用：填一次密码，助手帮你配好免密 */}

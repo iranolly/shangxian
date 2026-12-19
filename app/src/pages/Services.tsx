@@ -1,5 +1,5 @@
 // 本机服务页（D4 §3.8 重写）：
-// 列表工具条（搜索 / 筛选 / 排序）+ 批量模式 + 卡片增强（健康徽标 / lastFailure / 撤销删除）。
+// 列表工具条（搜索 / 筛选）+ 批量模式 + 卡片增强（健康徽标 / lastFailure / 撤销删除）。
 // 数据一律从 store 读；兼容旧外壳传进来的 props（只借用 onNavigate）。
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -18,7 +18,6 @@ import { ListToolbar } from "../components/list/ListToolbar";
 import {
   clearListFilters,
   SERVICE_FILTERS,
-  SERVICE_SORTS,
   setBulkMode,
   useBulkMode,
 } from "../components/list/listPrefs";
@@ -203,16 +202,16 @@ export function ServicesPage({ onNavigate, intent, onIntentDone }: Props = {}) {
         onEdit={openEdit}
         onLogs={openLogs}
         onRemove={askRemove}
+        onOpenTunnels={onNavigate ? () => onNavigate("tunnels") : undefined}
       />
     </div>
   );
 
   return (
-    <div className="page">
+    <div className="page page-wide">
       <header className="page-head">
         <div>
           <h1 className="page-title">本机服务</h1>
-          <p className="page-sub">记录端口和启动方式，用于启动与看护。</p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <button
@@ -231,7 +230,6 @@ export function ServicesPage({ onNavigate, intent, onIntentDone }: Props = {}) {
       {total === 0 ? (
         <div className="empty">
           <p className="empty-title">还没有登记本机服务</p>
-          <p className="empty-text">首次使用？请按以下三步操作。</p>
           <div className="empty-steps">
             <button type="button" className="card empty-step" onClick={() => onNavigate?.("servers")}>
               <span className={`empty-step-num${hasServers ? " done" : ""}`}>
@@ -270,7 +268,6 @@ export function ServicesPage({ onNavigate, intent, onIntentDone }: Props = {}) {
             shown={visibleIds.length}
             total={total}
             filters={filters}
-            sorts={SERVICE_SORTS}
             bulkMode={bulkMode}
             onToggleBulk={() => setBulkMode("services", !bulkMode)}
           />
@@ -278,7 +275,6 @@ export function ServicesPage({ onNavigate, intent, onIntentDone }: Props = {}) {
           {visibleIds.length === 0 ? (
             <div className="empty">
               <p className="empty-title">没有符合条件的服务</p>
-              <p className="empty-text">请更换关键词，或清空筛选条件。</p>
               <button
                 className="btn btn-primary"
                 onClick={() => clearListFilters("services")}

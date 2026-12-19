@@ -1,9 +1,10 @@
 // 访问保护状态（隧道卡片上用）：
-// - 持久黄标「待核对」：从快照的 protectionCheck 读（unknown / 超过 24 小时 / drift）；
+// - 网址节点里的门锁徽标：有保护就锁着，没保护就开着并标红；
+// - 待核对 / 核对失败：徽标后面多一个「核对」入口，核对完就消失（不再常驻一行字）；
 // - 漂移黄条：云端配置和设置对不上时给「打开云端配置 / 暂时不管」；
 // - HTTPS 红黄灯：从检查结果的 protectionCheck.extra 读（D3 §4）。
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import {
   checkTunnelAccess,
@@ -41,7 +42,7 @@ function countIps(detail?: string | null): number {
   return splitIps(detail).length;
 }
 
-/** 当前设置的完整说法（chip 用）：两者都开 / 只有密码 / 只有 IP / 无保护 */
+/** 当前设置的完整说法（弹层 / 提示用）：两者都开 / 只有密码 / 只有 IP / 无保护 */
 export function protectionSummary(t: TunnelView): {
   tone: "ok" | "warn";
   label: string;
@@ -65,6 +66,33 @@ export function protectionSummary(t: TunnelView): {
       : { tone: "warn", label: "仅白名单 IP（尚未填写 IP）" };
   }
   return { tone: "warn", label: "无访问保护" };
+}
+
+/**
+ * 网址节点里那一枚门锁的说法：只留最短的名词，够看清「有没有锁、锁了几样」。
+ * 长句子留给弹层和鼠标提示，卡片上不写。
+ */
+export function lockLabel(t: TunnelView): {
+  tone: "ok" | "warn" | "danger";
+  label: string;
+} {
+  const { password, ip } = accessFlags(t.access);
+  const ipCount = countIps(t.accessDetail);
+  if (password && ip) {
+    if (!t.hasPassword) return { tone: "warn", label: `密码没设 · 白名单 ${ipCount} 个` };
+    return { tone: "ok", label: `密码 + 白名单 ${ipCount} 个` };
+  }
+  if (password) {
+    return t.hasPassword
+      ? { tone: "ok", label: "密码" }
+      : { tone: "warn", label: "密码没设" };
+  }
+  if (ip) {
+    return ipCount > 0
+      ? { tone: "ok", label: `白名单 ${ipCount} 个` }
+      : { tone: "warn", label: "白名单没填" };
+  }
+  return { tone: "danger", label: "谁都能进" };
 }
 
 /** 待核对 = 没查过 / unknown / 上次核对超过 24 小时（和旧「访问保护」页口径一致） */
@@ -163,6 +191,8 @@ const FRESH_MS = 24 * 60 * 60 * 1000;
 export interface ExtraHttps {
   enabled?: boolean;
   certDays?: number | null;
+  /** 证书是否真的过期（按到期时间精确判断；旧缓存没有这个字段） */
+  certExpired?: boolean | null;
   redirect80?: boolean;
 }
 
@@ -179,18 +209,16 @@ export function readExtra(check?: ProtectionCheck | null): {
   const warnings = Array.isArray(obj.warnings)
     ? obj.warnings.filter((w): w is string => typeof w === "string")
     : [];
-  // 服务器 nginx 验不了 bcrypt 时密码会用兼容格式（apr1）；密码开着就顺带说明一句
-  const env = obj.env;
-  const bcryptUnsupported =
-    env && typeof env === "object"
-      ? (env as Record<string, unknown>).bcrypt === false
-      : false;
-  if (bcryptUnsupported && check?.expected?.password === true) {
-    warnings.push(
-      "这台服务器的 nginx 不支持更安全的密码格式（bcrypt），访问密码用的是兼容格式（apr1），不影响使用。",
-    );
-  }
+  // 注：nginx 不支持 bcrypt（只能用 apr1）属于「整台服务器」的事实，不是单条隧道的问题。
+  // 原先在这里 push 到 warnings，导致每张卡片都重复一遍同样的长句；改由发布隧道页顶部提示一次。
   return { https, warnings };
+}
+
+/** 这台服务器的 nginx 是否不支持 bcrypt（只认 apr1 兼容格式）——页面级提示用 */
+export function nginxApr1Only(tunnel: TunnelView | undefined | null): boolean {
+  const extra = tunnel?.protectionCheck?.extra as Record<string, unknown> | null | undefined;
+  const env = extra?.env as Record<string, unknown> | null | undefined;
+  return Boolean(env && typeof env === "object" && env.bcrypt === false);
 }
 
 export function httpsLight(
@@ -208,18 +236,15 @@ export function httpsLight(
       hint: "外部（访客）无法访问；请先到面板启用证书和 https",
     };
   }
-  if (typeof https.certDays === "number" && https.certDays <= 0) {
+  // 只在证书真的过期后提示；还剩几天（含不到一天 → certDays=0）都不提，避免长期黄条。
+  const certExpired =
+    https.certExpired === true ||
+    (typeof https.certDays === "number" && https.certDays < 0);
+  if (certExpired) {
     return {
       level: "red",
       text: "证书已过期",
       hint: "浏览器会提示警告；请到面板点击「续签证书」",
-    };
-  }
-  if (typeof https.certDays === "number" && https.certDays <= 7) {
-    return {
-      level: "red",
-      text: `证书还剩 ${https.certDays} 天，即将到期`,
-      hint: "请到面板点击「续签证书」；续期使用的 /.well-known 路径不要删除",
     };
   }
   if (password && plainOpen) {
@@ -241,13 +266,6 @@ export function httpsLight(
       level: "yellow",
       text: "http:// 和 https:// 均可访问",
       hint: "建议在面板启用「强制 HTTPS」，将 http:// 自动跳转到 https://",
-    };
-  }
-  if (typeof https.certDays === "number" && https.certDays <= 30) {
-    return {
-      level: "yellow",
-      text: `证书还剩 ${https.certDays} 天`,
-      hint: "请注意；面板通常会自动续期，续期失败会显示红灯",
     };
   }
   return null;
@@ -278,21 +296,33 @@ function timeText(at: number): string {
   });
 }
 
-interface Props {
-  tunnel: TunnelView;
-  /** 打开这条隧道的「云端配置」弹层（漂移条的按钮） */
-  onOpenNginx?: (tunnel: TunnelView) => void;
-  /** 点门禁小牌：打开「访问保护」弹层改密码 / 白名单 */
-  onEdit?: (tunnel: TunnelView) => void;
+// ---------- 一份状态，两处渲染（网址节点的门锁 + 卡片底部的问题条） ----------
+
+export interface ProtectionStatusView {
+  run(): void;
+  checking: boolean;
+  lock: { tone: "ok" | "warn" | "danger"; title: string };
+  /** 需要在门锁后面补一个「核对」入口 */
+  needsCheck: boolean;
+  /** 云端对不上 / 核对失败 / https 灯：都是要说一句的状态 */
+  issues: ReactNode;
 }
 
-export function ProtectionStatus({ tunnel, onOpenNginx, onEdit }: Props) {
+/**
+ * 访问保护的共享状态。卡片把门锁放进网址节点，把 issues 放在卡片底部；
+ * 两处共用同一份检查结果，不会各查一次。
+ */
+export function useProtectionStatus(
+  tunnel: TunnelView,
+  onOpenNginx?: (tunnel: TunnelView) => void,
+): ProtectionStatusView {
   const [state, setState] = useState<CheckState | null>(null);
   const [driftHidden, setDriftHidden] = useState(false);
-  const summary = protectionSummary(tunnel);
   const { password, ip } = accessFlags(tunnel.access);
   const check = tunnel.protectionCheck;
   const now = Date.now();
+  const summary = protectionSummary(tunnel);
+  const lock = lockLabel(tunnel);
 
   // 把设置拼成一个字符串：快照每 800ms 刷新一次，内容没变时不要清掉检查结果。
   const settingKey = `${tunnel.id}|${password ? "p" : ""}${ip ? "i" : ""}|${
@@ -303,33 +333,34 @@ export function ProtectionStatus({ tunnel, onOpenNginx, onEdit }: Props) {
     setState(null);
   }, [settingKey]);
 
-  const run = async () => {
+  const run = () => {
     setState({ phase: "loading" });
-    try {
-      const cloud = await checkTunnelCloud(tunnel.id, "full");
-      const actual =
-        cloud.actual ??
-        cloud.check.cloud ?? {
-          confFound: false,
-          passwordOn: false,
-          ipOn: false,
-          allowIps: [],
-          htpasswdExists: false,
-        };
-      setState({ phase: "done", actual, cloud, at: Date.now() });
-    } catch {
-      // 新命令没上线 / 浏览器预览：退回旧的 check_tunnel_access
+    void (async () => {
       try {
-        const actual = await checkTunnelAccess(tunnel.id);
-        setState({ phase: "done", actual, cloud: null, at: Date.now() });
-      } catch (e) {
-        setState({ phase: "error", message: errorText(e) });
+        const cloud = await checkTunnelCloud(tunnel.id, "full");
+        const actual =
+          cloud.actual ??
+          cloud.check.cloud ?? {
+            confFound: false,
+            passwordOn: false,
+            ipOn: false,
+            allowIps: [],
+            htpasswdExists: false,
+          };
+        setState({ phase: "done", actual, cloud, at: Date.now() });
+      } catch {
+        // 新命令没上线 / 浏览器预览：退回旧的 check_tunnel_access
+        try {
+          const actual = await checkTunnelAccess(tunnel.id);
+          setState({ phase: "done", actual, cloud: null, at: Date.now() });
+        } catch (e) {
+          setState({ phase: "error", message: errorText(e) });
+        }
       }
-    }
+    })();
   };
 
-  const freshCheck =
-    state?.phase === "done" && state.cloud ? state.cloud.check : null;
+  const freshCheck = state?.phase === "done" && state.cloud ? state.cloud.check : null;
   const { https, warnings } = readExtra(freshCheck ?? check);
   const light = httpsLight(tunnel, https);
   const httpsDismissKey = `https:${tunnel.id}`;
@@ -337,117 +368,70 @@ export function ProtectionStatus({ tunnel, onOpenNginx, onEdit }: Props) {
     isDismissed(httpsDismissKey, HTTPS_DISMISS_MS),
   );
 
-  // 持久 chip：unknown / 超过 24 小时 / drift 都算「待核对」
   const checkStatus = check?.status ?? "unknown";
   const checkTs = check?.ts ?? null;
   const stale = checkTs === null || now - checkTs > FRESH_MS;
-  let chipTone: "ok" | "warn" | "danger";
-  let chipLabel: string;
-  if (!password && !ip) {
-    chipTone = "danger";
-    chipLabel = "无访问保护";
-  } else if (checkStatus === "ok" && !stale) {
-    chipTone = "ok";
-    chipLabel = `✓ ${summary.label}`;
-  } else if (checkStatus === "error") {
-    chipTone = "warn";
-    chipLabel = `${summary.label} · 核对失败`;
-  } else {
-    chipTone = "warn";
-    chipLabel = `${summary.label} · 待核对`;
-  }
-  const chipTitle =
-    !password && !ip
-      ? onEdit
-        ? "当前无访问保护；点击可添加访问保护"
-        : "这条隧道当前无访问保护"
-      : checkTs === null
-        ? "尚未核对云端，请点击「检查云端」"
-        : `上次核对：${timeText(checkTs)}`;
-
   const result = state?.phase === "done" ? cloudCheck(tunnel, state.actual) : null;
   const showDrift = checkStatus === "drift" && !driftHidden;
 
-  const chipClass = `chip${onEdit ? " chip-btn" : ""} ${
-    chipTone === "danger" ? "danger" : chipTone
-  }`;
+  const checkTitle = !password && !ip ? "这条隧道当前没有访问保护" : checkTs === null
+    ? "还没核对过云端"
+    : `上次核对：${timeText(checkTs)}`;
 
-  return (
-    <div>
-      <div className="protect-row">
-        {onEdit ? (
-          <button
-            type="button"
-            className={chipClass}
-            title={chipTitle}
-            onClick={() => onEdit(tunnel)}
-          >
-            {chipLabel}
-          </button>
-        ) : (
-          <span className={chipClass} title={chipTitle}>
-            {chipLabel}
-          </span>
-        )}
-        <button
-          className="link-btn"
-          disabled={state?.phase === "loading"}
-          onClick={() => void run()}
-        >
-          {state?.phase === "loading" ? "检查中…" : "检查云端"}
-        </button>
-        {state?.phase === "done" && (
-          <span className="protect-result" style={{ color: "var(--text-3)" }}>
-            上次检查 {timeText(state.at)}：
-          </span>
-        )}
-        {result && (
-          <span className={`protect-result ${result.tone}`} title={result.hint}>
-            {result.tone === "ok" ? "✓ " : "⚠ "}
-            {result.text}
-          </span>
-        )}
-        {result?.htpasswdMissing && (
-          <span
-            className="protect-result warn"
-            title="密码可能无法使用，请在云端配置中重新生成"
-          >
-            ⚠ 服务器上还没有密码文件
-          </span>
-        )}
-        {state?.phase === "error" && (
-          <span className="protect-result warn">⚠ 检查失败：{state.message}</span>
-        )}
-      </div>
+  const needsCheck =
+    Boolean(password || ip) &&
+    (checkStatus === "unknown" ||
+      checkStatus === "error" ||
+      checkStatus === "drift" ||
+      (checkStatus === "ok" && stale));
 
+  const issues = (
+    <>
       {showDrift && (
         <div className="drift-bar">
-          <span
-            title={`${driftText(check?.driftFields ?? [])}；重新粘贴一次云端配置即可修复`}
-          >
+          <span title={`${driftText(check?.driftFields ?? [])}；重新粘贴一次云端配置即可修复`}>
             云端与设置不一致
           </span>
-          {onOpenNginx && (
+          {onOpenNginx ? (
             <button className="link-btn" onClick={() => onOpenNginx(tunnel)}>
               打开云端配置
             </button>
-          )}
+          ) : null}
+          <button className="link-btn" onClick={run}>
+            重新核对
+          </button>
           <button className="link-btn" onClick={() => setDriftHidden(true)}>
-            暂不处理
+            先不管
           </button>
         </div>
       )}
 
       {checkStatus === "error" && (
-        <div className="drift-bar">
+        <div className="drift-bar error">
           <span title={check?.error ?? "原因未知"}>云端核对失败</span>
-          <button className="link-btn" onClick={() => void run()}>
+          <button className="link-btn" onClick={run}>
             再检查一次
           </button>
-          <button className="link-btn" onClick={() => setDriftHidden(true)}>
-            暂不处理
-          </button>
         </div>
+      )}
+
+      {result && result.tone === "warn" && (
+        <div className="warn-line" title={result.hint}>
+          {result.text}
+        </div>
+      )}
+      {result && result.tone === "ok" && (
+        <div className="reason-line ok">
+          <span className="text">{result.text}</span>
+        </div>
+      )}
+      {result?.htpasswdMissing && (
+        <div className="warn-line" title="密码可能无法使用，请在云端配置中重新生成">
+          服务器上还没有密码文件
+        </div>
+      )}
+      {state?.phase === "error" && (
+        <div className="warn-line">检查失败：{state.message}</div>
       )}
 
       {light && !httpsDismissed && (
@@ -455,29 +439,22 @@ export function ProtectionStatus({ tunnel, onOpenNginx, onEdit }: Props) {
           className={light.level === "red" ? "error-line" : "warn-line"}
           title={light.hint}
         >
-          {light.level === "red" ? "红灯： " : "注意： "}
           {light.text}
-          {onOpenNginx && (
-            <>
-              {" "}
-              <button className="link-btn" onClick={() => onOpenNginx(tunnel)}>
-                查看解决方法
-              </button>
-            </>
-          )}
+          {onOpenNginx ? (
+            <button className="link-btn" onClick={() => onOpenNginx(tunnel)}>
+              怎么改
+            </button>
+          ) : null}
           {light.level === "red" && (
-            <>
-              {" "}
-              <button
-                className="link-btn"
-                onClick={() => {
-                  dismiss(httpsDismissKey);
-                  setHttpsDismissed(true);
-                }}
-              >
-                暂不处理
-              </button>
-            </>
+            <button
+              className="link-btn"
+              onClick={() => {
+                dismiss(httpsDismissKey);
+                setHttpsDismissed(true);
+              }}
+            >
+              暂不处理
+            </button>
           )}
         </div>
       )}
@@ -487,7 +464,77 @@ export function ProtectionStatus({ tunnel, onOpenNginx, onEdit }: Props) {
           {text}
         </div>
       ))}
+    </>
+  );
 
+  return {
+    run,
+    checking: state?.phase === "loading",
+    lock: { tone: lock.tone, title: summary.label ? `${summary.label}；${checkTitle}` : checkTitle },
+    needsCheck,
+    issues,
+  };
+}
+
+function LockGlyph({ open }: { open: boolean }) {
+  return (
+    <svg viewBox="0 0 12 14" aria-hidden="true">
+      <rect x="1.2" y="6" width="9.6" height="7" rx="1.6" />
+      {open ? (
+        <path d="M3.6 6V4.2a2.6 2.6 0 0 1 5.2 0v.9" />
+      ) : (
+        <path d="M3.6 6V4.2a2.4 2.4 0 0 1 4.8 0V6" />
+      )}
+    </svg>
+  );
+}
+
+/** 网址节点里的门锁：点它去改密码 / 白名单 */
+export function ProtectionLock({
+  tunnel,
+  prot,
+  onEdit,
+}: {
+  tunnel: TunnelView;
+  prot: ProtectionStatusView;
+  onEdit?: (tunnel: TunnelView) => void;
+}) {
+  const label = lockLabel(tunnel);
+  const className = `route-lock ${label.tone}`;
+  return (
+    <div className="route-lock-row">
+      {onEdit ? (
+        <button
+          type="button"
+          className={className}
+          title={prot.lock.title}
+          onClick={() => onEdit(tunnel)}
+        >
+          <LockGlyph open={label.tone !== "ok"} />
+          <span>{label.label}</span>
+        </button>
+      ) : (
+        <span className={className} title={prot.lock.title}>
+          <LockGlyph open={label.tone !== "ok"} />
+          <span>{label.label}</span>
+        </span>
+      )}
+      {prot.needsCheck ? (
+        <button
+          type="button"
+          className="route-check"
+          disabled={prot.checking}
+          title="核对云端实际生效的保护"
+          onClick={prot.run}
+        >
+          {prot.checking ? "核对中" : "核对"}
+        </button>
+      ) : null}
     </div>
   );
+}
+
+/** 卡片底部的问题条：漂移、核对失败、HTTPS 灯、云端警告 */
+export function ProtectionIssues({ prot }: { prot: ProtectionStatusView }) {
+  return <>{prot.issues}</>;
 }

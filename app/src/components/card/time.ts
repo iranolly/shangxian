@@ -1,21 +1,6 @@
 // 卡片上的时间 / 时长文案（D4 §3.2 lib/format.ts 的等价实现，只保留卡片用得到的几个）。
 // lib/ 不在本波（E2）的文件范围里，所以放在卡片目录下。
 
-/** <60 → "刚刚"；<1 小时 → "X 分钟"；<1 天 → "X 小时 Y 分"（Y=0 省略）；否则 "X 天 Y 小时" */
-export function formatUptime(secs: number): string {
-  const total = Math.max(0, Math.floor(secs));
-  if (total < 60) return "刚刚";
-  if (total < 3600) return `${Math.floor(total / 60)} 分钟`;
-  if (total < 86400) {
-    const hours = Math.floor(total / 3600);
-    const mins = Math.floor((total % 3600) / 60);
-    return mins === 0 ? `${hours} 小时` : `${hours} 小时 ${mins} 分`;
-  }
-  const days = Math.floor(total / 86400);
-  const hours = Math.floor((total % 86400) / 3600);
-  return hours === 0 ? `${days} 天` : `${days} 天 ${hours} 小时`;
-}
-
 /** <60 → "X 秒后"；≥60 → "X 分钟后"（向上取整） */
 export function formatRetryIn(secs: number): string {
   const total = Math.max(0, Math.ceil(secs));

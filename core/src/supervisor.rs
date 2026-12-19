@@ -46,6 +46,11 @@ pub struct TunnelSpec {
     pub retry_base: Duration,
     /// 退避上限。
     pub retry_max: Duration,
+    /// 连续失败超过这么久，认为不是「抖一下」而是真断网，改用慢速重试。
+    pub long_outage_after: Duration,
+    /// 长时间断网时的重试间隔（默认 2 分钟）。
+    /// 真机踩过：整夜断网时每 30 秒重试一次，28 小时刷出 3338 条事件。
+    pub long_outage_backoff: Duration,
     /// 连续存活超过它，认为本次"站稳了"，退避重置。
     pub stable_after: Duration,
     /// 远端残留清理参数（None = 不清理）
@@ -61,6 +66,8 @@ impl TunnelSpec {
             args,
             retry_base: Duration::from_secs(2),
             retry_max: Duration::from_secs(30),
+            long_outage_after: Duration::from_secs(300),
+            long_outage_backoff: Duration::from_secs(120),
             stable_after: Duration::from_secs(60),
             cleanup: None,
         }
@@ -96,6 +103,10 @@ pub enum Phase {
 
 /// 连续失败到这么多次（且从没站稳过）就不再自动重试。
 /// 退避 2→30 秒，20 次约 8.5 分钟（D1 §9.1）。
+///
+/// **只算「配置/环境写错」类的失败**：远端端口被旧会话占着、网络超时、连接被重置
+/// 这类是环境抖动（重启后第一分钟最容易撞上），不计入上限、也不会把人拦停在
+/// 「发布失败」上——它们会自己好（见 [`Tunnel::counts_toward_give_up`]）。
 pub const MAX_ATTEMPTS_BEFORE_STOP: u32 = 20;
 
 /// 重试状态：只有两个值，界面按它决定显示「重连中」还是「出错 + 再试一次」。
@@ -164,6 +175,8 @@ pub struct Tunnel {
     job: Option<Job>,
     attempt: u32,
     backoff: Duration,
+    /// 本轮「连续失败」从什么时候开始（连上就清空）：超过 long_outage_after 就慢速重试
+    failing_since: Option<Instant>,
     started_at: Option<Instant>,
     retry_at: Option<Instant>,
     first_spawned: bool,
@@ -213,6 +226,7 @@ impl Tunnel {
             job: None,
             attempt: 0,
             backoff,
+            failing_since: None,
             started_at: None,
             retry_at: None,
             first_spawned: false,
@@ -345,6 +359,7 @@ impl Tunnel {
     pub fn reset_for_retry(&mut self) {
         self.attempt = 0;
         self.backoff = self.spec.retry_base;
+        self.failing_since = None;
         self.retry_at = None;
         self.retry_state = RetryState::Active;
         self.reason_code = None;
@@ -354,9 +369,48 @@ impl Tunnel {
         self.phase = Phase::Idle;
     }
 
+    /// 下一步会等多久（不改状态）。事件里的 retry_in 用它，避免界面倒计时和实际不符。
+    fn peek_retry_delay(&self) -> Duration {
+        if let Some(since) = self.failing_since {
+            if since.elapsed() >= self.spec.long_outage_after {
+                return self.spec.long_outage_backoff;
+            }
+        }
+        std::cmp::min(self.backoff, self.spec.retry_max)
+    }
+
+    /// 算出「这次失败后该等多久再试」，并把退避推进一步。
+    ///
+    /// 平时指数退避（2s → 30s 封顶）；连续失败超过 `long_outage_after`（默认 5 分钟）
+    /// 就认定是真断网，改为固定的 `long_outage_backoff`（默认 2 分钟）一轮。
+    /// 连上后 `failing_since` 清空，下一次又从头 2s 开始。
+    fn schedule_retry(&mut self) -> Duration {
+        if let Some(since) = self.failing_since {
+            if since.elapsed() >= self.spec.long_outage_after {
+                self.backoff = self.spec.long_outage_backoff;
+                return self.spec.long_outage_backoff;
+            }
+        }
+        let delay = std::cmp::min(self.backoff, self.spec.retry_max);
+        self.backoff = std::cmp::min(self.backoff * 2, self.spec.retry_max);
+        delay
+    }
+
     /// 从没站稳过，且连续失败到上限 → 该停手了。
     fn should_give_up(&self) -> bool {
         !self.stable_once && self.attempt >= MAX_ATTEMPTS_BEFORE_STOP
+    }
+
+    /// 这类失败算不算「配置写错、该停手」的证据。
+    ///
+    /// 不算的三种是环境抖动：重启后服务器上还挂着旧会话、远端端口绑不上；或者网络
+    /// 刚断还没恢复。它们不代表用户哪里填错了，而且会自己好——继续退避重试就行，
+    /// 停手反而要用户手工去点（真机踩过：重启后撞上旧会话占用，8.5 分钟就停手）。
+    fn counts_toward_give_up(code: ReasonCode) -> bool {
+        !matches!(
+            code,
+            ReasonCode::RemotePortBusy | ReasonCode::NetTimeout | ReasonCode::ConnReset
+        )
     }
 
     /// 停手：不再自动重试，等用户「再试一次」。
@@ -382,6 +436,8 @@ impl Tunnel {
 
     /// 记一次失败（带具体细节的文案）。
     fn note_failure_text(&mut self, code: ReasonCode, reason: String) {
+        // 记下「连续失败从什么时候开始」：超过 5 分钟就慢速重试（见 schedule_retry）。
+        self.failing_since.get_or_insert_with(Instant::now);
         self.reason_code = Some(code);
         self.last_failure = Some(LastFailure {
             ts_ms: now_wall_ms(),
@@ -433,6 +489,12 @@ impl Tunnel {
                     self.connected_at = None;
                     self.connected_at_wall = None;
 
+                    // 环境类失败不计入停手计数：把之前攒的次数也清掉，免得「环境问题
+                    // 攒够 20 次 + 后来真的写错一次」直接被判停手。
+                    if !Self::counts_toward_give_up(code) {
+                        self.attempt = 0;
+                    }
+
                     if reset_backoff {
                         self.backoff = self.spec.retry_base;
                         self.attempt = 0;
@@ -462,7 +524,11 @@ impl Tunnel {
                         return events;
                     }
 
-                    let retry_in = self.backoff;
+                    let retry_in = if reset_backoff {
+                        self.spec.retry_base
+                    } else {
+                        self.schedule_retry()
+                    };
                     self.retry_at = Some(Instant::now() + retry_in);
                     self.phase = Phase::Backoff {
                         until: Instant::now() + retry_in,
@@ -476,10 +542,6 @@ impl Tunnel {
                         reset_backoff,
                         code,
                     });
-
-                    if !reset_backoff {
-                        self.backoff = std::cmp::min(self.backoff * 2, self.spec.retry_max);
-                    }
                 }
                 Ok(None) => {
                     // 进程活着 ≠ 真的连上了：必须看到 ssh 说 "remote forward success"
@@ -488,6 +550,7 @@ impl Tunnel {
                     if !self.connected && self.log_has_marker_since(self.log_scan_from) {
                         self.connected = true;
                         self.ever_connected = true;
+                        self.failing_since = None;
                         self.connected_at = Some(Instant::now());
                         self.connected_at_wall = Some(now_wall_ms());
                         self.reconnects_total = self.reconnects_total.saturating_add(1);
@@ -511,15 +574,15 @@ impl Tunnel {
                     }
                 }
                 Err(err) => {
+                    self.note_failure(ReasonCode::ExitUnknown);
                     events.push(Event::Exited {
                         attempt: self.attempt,
                         exit_code: None,
                         uptime: self.started_at.map(|t| t.elapsed()).unwrap_or_default(),
-                        retry_in: self.backoff,
+                        retry_in: self.peek_retry_delay(),
                         reset_backoff: false,
                         code: ReasonCode::ExitUnknown,
                     });
-                    self.note_failure(ReasonCode::ExitUnknown);
                     self.child = None;
                     self.job = None;
                     if self.should_give_up() {
@@ -527,9 +590,10 @@ impl Tunnel {
                         let _ = err;
                         return events;
                     }
-                    self.retry_at = Some(Instant::now() + self.backoff);
+                    let retry_in = self.schedule_retry();
+                    self.retry_at = Some(Instant::now() + retry_in);
                     self.phase = Phase::Backoff {
-                        until: Instant::now() + self.backoff,
+                        until: Instant::now() + retry_in,
                     };
                     let _ = err;
                 }
@@ -623,12 +687,11 @@ impl Tunnel {
                     return events;
                 }
 
-                let retry_in = self.backoff;
+                let retry_in = self.schedule_retry();
                 self.retry_at = Some(Instant::now() + retry_in);
                 self.phase = Phase::Backoff {
                     until: Instant::now() + retry_in,
                 };
-                self.backoff = std::cmp::min(self.backoff * 2, self.spec.retry_max);
                 events.push(Event::SpawnFailed {
                     error: err.to_string(),
                     retry_in,
@@ -951,6 +1014,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 连续失败超过 long_outage_after（默认 5 分钟）之后，重试间隔固定成
+    /// long_outage_backoff（默认 2 分钟），不再每 30 秒刷一次。
+    #[test]
+    fn long_outage_slows_retry_to_fixed_interval() {
+        let dir = std::env::temp_dir().join(format!("sx-long-outage-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut spec = TunnelSpec::new(
+            "断网",
+            PathBuf::from(r"C:\definitely-missing-ssh-for-test.exe"),
+            Vec::new(),
+        );
+        spec.long_outage_after = Duration::from_millis(1);
+        spec.long_outage_backoff = Duration::from_secs(120);
+        let mut tunnel = Tunnel::new(spec, dir, null_reporter());
+
+        // 平时还是指数退避：2s → 4s
+        assert_eq!(tunnel.schedule_retry(), Duration::from_secs(2));
+        assert_eq!(tunnel.schedule_retry(), Duration::from_secs(4));
+
+        // 已经连续失败很久：固定 2 分钟一轮
+        tunnel.failing_since = Some(Instant::now() - Duration::from_secs(600));
+        assert_eq!(tunnel.schedule_retry(), Duration::from_secs(120));
+        assert_eq!(tunnel.schedule_retry(), Duration::from_secs(120));
+        assert_eq!(tunnel.peek_retry_delay(), Duration::from_secs(120));
+
+        // 连上之后从头开始
+        tunnel.failing_since = None;
+        tunnel.backoff = tunnel.spec.retry_base;
+        assert_eq!(tunnel.peek_retry_delay(), Duration::from_secs(2));
+    }
+
     #[test]
     fn gave_up_after_twenty_without_stable() {
         let dir = std::env::temp_dir();
@@ -970,6 +1064,70 @@ mod tests {
         let events = tunnel.poll();
         assert!(events.is_empty());
         assert_eq!(tunnel.attempt(), MAX_ATTEMPTS_BEFORE_STOP);
+    }
+
+    #[test]
+    fn env_failures_dont_count_toward_give_up() {
+        // 环境抖动：不该停手（自己会好，而且重启后第一分钟最容易撞上）
+        for code in [
+            ReasonCode::RemotePortBusy,
+            ReasonCode::NetTimeout,
+            ReasonCode::ConnReset,
+        ] {
+            assert!(
+                !Tunnel::counts_toward_give_up(code),
+                "{code:?} 是环境问题，不该计入停手上限"
+            );
+        }
+        // 配置写错：仍然要停手，等用户去改
+        for code in [
+            ReasonCode::AuthDenied,
+            ReasonCode::DnsFail,
+            ReasonCode::ConnRefused,
+            ReasonCode::KeyUnusable,
+            ReasonCode::HostKeyChanged,
+        ] {
+            assert!(Tunnel::counts_toward_give_up(code), "{code:?} 该计入停手上限");
+        }
+    }
+
+    /// 真机形态：远端端口被旧会话占着，失败再多次也不停手、计数不涨。
+    #[test]
+    fn port_busy_never_gives_up() {
+        let dir = std::env::temp_dir();
+        // 真起一个立刻退出的进程（退出码 255 和 ssh 一致），日志里写上「端口绑不上」
+        let spec = TunnelSpec::new(
+            "端口被占",
+            PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+            vec!["/c".into(), "exit".into(), "255".into()],
+        );
+        let mut tunnel = Tunnel::new(spec, dir, null_reporter());
+        std::fs::write(
+            tunnel.log_path(),
+            "debug1: identity file C:\\x type -1\r\nError: remote port forwarding failed for listen port 13041\r\n",
+        )
+        .expect("写日志");
+        for _ in 0..(MAX_ATTEMPTS_BEFORE_STOP * 2) {
+            tunnel.retry_at = Some(Instant::now() - Duration::from_millis(1));
+            tunnel.poll();
+            // 给子进程一点时间真的退出，下一个 poll 才能处理这次失败
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            tunnel.retry_state(),
+            RetryState::Active,
+            "环境类失败不该把人拦停在发布失败上"
+        );
+        assert!(
+            tunnel.attempt() < MAX_ATTEMPTS_BEFORE_STOP,
+            "环境类失败不该把计数攒到停手上限（实际 {}）",
+            tunnel.attempt()
+        );
+        assert_eq!(
+            tunnel.reason_code(),
+            Some(ReasonCode::RemotePortBusy),
+            "日志里的端口失败必须被认出来（带 -v 样板行也不行）"
+        );
     }
 
     #[test]

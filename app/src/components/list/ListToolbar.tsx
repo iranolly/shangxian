@@ -1,4 +1,4 @@
-// 列表工具条（D4 §3.3 ListToolbar）：搜索 / 状态 chips / 排序下拉 / 分组开关 / 批量管理。
+// 列表工具条（D4 §3.3 ListToolbar）：搜索 / 状态 chips / 分组开关 / 批量管理。
 // 搜索本地先更新（输入不卡），120ms 后才写进偏好；Esc 或 ✕ 立刻清空。
 
 import { useEffect, useRef, useState } from "react";
@@ -19,17 +19,11 @@ interface FilterOption {
   count: number;
 }
 
-interface SortOption {
-  value: string;
-  label: string;
-}
-
 interface Props {
   page: ListPage;
   shown: number;
   total: number;
   filters: FilterOption[];
-  sorts: SortOption[];
   /** 传了才显示「按服务器分组」开关（本机服务页不分组） */
   groupLabel?: string;
   bulkMode: boolean;
@@ -37,8 +31,8 @@ interface Props {
 }
 
 const SEARCH_PLACEHOLDER: Record<ListPage, string> = {
-  tunnels: "搜索名称、网址、端口…",
-  services: "搜索名称、端口…",
+  tunnels: "搜索",
+  services: "搜索",
 };
 
 export function ListToolbar({
@@ -46,7 +40,6 @@ export function ListToolbar({
   shown,
   total,
   filters,
-  sorts,
   groupLabel,
   bulkMode,
   onToggleBulk,
@@ -54,7 +47,6 @@ export function ListToolbar({
   const tunnelPrefs = useTunnelPrefs();
   const servicePrefs = useServicePrefs();
   const query = page === "tunnels" ? tunnelPrefs.query : servicePrefs.query;
-  const sort = page === "tunnels" ? tunnelPrefs.sort : servicePrefs.sort;
   const selected: string[] | "all" =
     page === "tunnels" ? tunnelPrefs.status : servicePrefs.status;
 
@@ -115,11 +107,6 @@ export function ListToolbar({
     }
   };
 
-  const changeSort = (value: string) => {
-    if (page === "tunnels") setTunnelPrefs({ sort: value as typeof tunnelPrefs.sort });
-    else setServicePrefs({ sort: value as typeof servicePrefs.sort });
-  };
-
   const toggleGroup = (on: boolean) => setTunnelPrefs({ groupByServer: on });
 
   return (
@@ -150,18 +137,6 @@ export function ListToolbar({
             </button>
           ) : null}
         </div>
-        <select
-          className="select"
-          aria-label="排序方式"
-          value={sort}
-          onChange={(e) => changeSort(e.target.value)}
-        >
-          {sorts.map((s) => (
-            <option key={s.value} value={s.value}>
-              {s.label}
-            </option>
-          ))}
-        </select>
         {groupLabel ? (
           <label className="switch">
             <input
@@ -178,25 +153,24 @@ export function ListToolbar({
       </div>
 
       <div className="toolbar-row toolbar-chips" role="group" aria-label="状态筛选">
-        {filters.map((f) => (
-          <button
-            key={f.value}
-            type="button"
-            className={`chip-btn${isActive(f.value) ? " active" : ""}`}
-            aria-pressed={isActive(f.value)}
-            onClick={() => toggleFilter(f.value)}
-          >
-            {f.label}
-            <span className="chip-count">{f.count}</span>
-          </button>
-        ))}
+        {/* 数量为 0 的档位不显示：一排全是 0 的时候，眼睛没有落点 */}
+        {filters
+          .filter((f) => f.value === "all" || f.count > 0 || isActive(f.value))
+          .map((f) => (
+            <button
+              key={f.value}
+              type="button"
+              className={`chip-btn${isActive(f.value) ? " active" : ""}`}
+              aria-pressed={isActive(f.value)}
+              onClick={() => toggleFilter(f.value)}
+            >
+              {f.label}
+              <span className="chip-count">{f.count}</span>
+            </button>
+          ))}
         {query ? (
-          <span className="hint toolbar-hint">
-            找到 {shown} 条（共 {total} 条）
-          </span>
-        ) : (
-          <span className="hint toolbar-hint">共 {total} 条</span>
-        )}
+          <span className="hint toolbar-hint">找到 {shown} 条（共 {total} 条）</span>
+        ) : null}
       </div>
     </div>
   );

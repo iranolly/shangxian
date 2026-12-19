@@ -3,6 +3,7 @@
 // 计数与状态徽标由侧栏自己订阅 store（D4 §3.8：避免整树重渲染）。
 
 import { useStore } from "../store/useStore";
+import "../styles/route.css";
 
 export type PageKey = "services" | "tunnels" | "servers" | "settings";
 
@@ -105,22 +106,32 @@ export function Sidebar({ current, onNavigate }: Props) {
         <button
           className={`nav-item${current === "tunnels" ? " active" : ""}`}
           aria-current={current === "tunnels" ? "page" : undefined}
+          aria-label={
+            tunnelsTotal > 0
+              ? `发布隧道，${tunnelsRunning} 条在发布${tunnelsDown > 0 ? `，${tunnelsDown} 条断开` : ""}`
+              : undefined
+          }
           onClick={() => onNavigate("tunnels")}
         >
           <IconTunnels />
           <span className="nav-text">
             <span>发布隧道</span>
             {tunnelsTotal > 0 ? (
-              <span className="nav-sub">
-                发布中 {tunnelsRunning} · 断开 {tunnelsDown}
+              <span className="nav-states" aria-hidden="true">
+                <span className="item">
+                  <span className="dot running" />
+                  {tunnelsRunning}
+                </span>
+                {tunnelsDown > 0 ? (
+                  <span className="item warn">
+                    <span className="warn-glyph">⚠</span>
+                    {tunnelsDown}
+                  </span>
+                ) : null}
               </span>
             ) : null}
           </span>
-          {tunnelsDown > 0 ? (
-            <span className="nav-badge" title={`${tunnelsDown} 条断开`}>
-              {tunnelsDown}
-            </span>
-          ) : tunnelsTotal > 0 ? (
+          {tunnelsDown > 0 ? null : tunnelsTotal > 0 ? (
             <span className="nav-count">{tunnelsTotal}</span>
           ) : null}
         </button>

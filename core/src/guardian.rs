@@ -76,7 +76,7 @@ pub struct StopAllReport {
 }
 
 /// 一台本机服务（界面用）。
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceView {
     pub id: String,
@@ -106,7 +106,7 @@ pub struct ServiceView {
 }
 
 /// 一条发布隧道（界面用）。
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelView {
     pub id: String,
@@ -151,7 +151,7 @@ pub struct TunnelView {
     pub key_path: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerView {
     pub id: String,
@@ -167,7 +167,7 @@ pub struct ServerView {
 // ---------- 界面提交的输入 ----------
 
 /// 新增/编辑本机服务。
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceInput {
     pub id: Option<String>,
@@ -182,7 +182,7 @@ pub struct ServiceInput {
 }
 
 /// 新增隧道（向导提交）。
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewTunnelInput {
     pub name: String,
@@ -199,7 +199,7 @@ pub struct NewTunnelInput {
 }
 
 /// 编辑已有隧道。
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateTunnelInput {
     pub id: String,
@@ -216,7 +216,7 @@ pub struct UpdateTunnelInput {
 }
 
 /// 新增/编辑服务器。
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerInput {
     pub id: Option<String>,
@@ -1722,6 +1722,36 @@ impl Guardian {
             services_stopped,
             services_failed,
         }
+    }
+
+    /// 关机前只停隧道：不动 `enabled`、不碰本机服务。
+    ///
+    /// 目的就一个——让客户端的 TCP 连接**尽早**关掉，服务器上的 sshd 才会立刻回收远端
+    /// 端口。等到系统把进程硬杀掉才关，可能已经发不出去了，服务器上就留下一个占着端口的
+    /// 旧会话（真机踩过：重启后 13041 被上一次的会话占了两天半，新隧道一律绑不上）。
+    ///
+    /// 返回停掉的隧道条数。
+    pub fn stop_tunnels_for_shutdown(&mut self) -> usize {
+        let ids: Vec<String> = self.tunnels.keys().cloned().collect();
+        let mut stopped = 0usize;
+        for id in ids {
+            if let Some(mut tunnel) = self.tunnels.remove(&id) {
+                tunnel.stop();
+                stopped += 1;
+            }
+            self.tunnel_fingerprints.remove(&id);
+            self.reconnects_seen.remove(&id);
+        }
+        stopped
+    }
+
+    /// 关机被取消时，把配置里 `enabled` 的隧道按原样拉回来。
+    ///
+    /// [`Self::stop_tunnels_for_shutdown`] 只停进程、不改 `enabled`，所以直接按配置重建
+    /// 就回到关机前的样子；返回重建后运行中的隧道条数。
+    pub fn revive_enabled_tunnels(&mut self) -> usize {
+        self.sync_tunnels();
+        self.tunnels.len()
     }
 
     // ---------- 隧道：增删改 + 启停 ----------

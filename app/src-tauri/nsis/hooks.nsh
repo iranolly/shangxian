@@ -4,8 +4,9 @@
 ;
 ; 本文件负责：
 ;   1) 结束页「现在就打开 上线助手」/ 卸载确认页大白话文案；
-;   2) 安装/卸载前先停掉应用拉起的隧道和本机服务（cli.exe app stop-all --yes）；
+;   2) 安装/卸载前先停掉后台核心（计划任务）与应用拉起的隧道和本机服务；
 ;   3) 覆盖升级时把 HKCU Run 自启项存一边、装完还回去（模板卸载会删 Run 值）；
+;      后台核心的计划任务反过来：升级不动它，只有真卸载才删（D6 §6.2）；
 ;   4) 把模板建的 Shangxian.lnk 改名成 上线助手.lnk（开始菜单 / 桌面）；
 ;   5) 卸载时按勾选框清理真实数据目录 %APPDATA%\Shangxian 与 %LOCALAPPDATA%\Shangxian。
 ; 依赖：模板已 include MUI2(LogicLib) / FileFunc / StrFunc；nsExec 是 NSIS 自带插件。
@@ -16,6 +17,32 @@
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "确定要卸载 上线助手 吗？$\r$\n$\r$\n• 发布中的隧道将先停止；应用启动的本机服务也会停止$\r$\n• 配置和密钥默认保留，如需一并删除请勾选下方「同时删除配置和密钥」$\r$\n$\r$\n点击「卸载」开始。"
 
 ; ---------- 公共动作 ----------
+
+; 停掉「不需登录也生效」的后台核心（D6）：它在会话 0 里跑，不先停掉会导致
+; app.exe 被占用、卸载删不掉，而且任务下次开机还会拉一个已经卸掉的 exe。
+; 任务不存在就什么都不做（大多数用户根本没开这个开关）。
+!macro SX_STOP_CORE
+  nsExec::ExecToStack 'schtasks /query /tn "\Shangxian\Core"'
+  Pop $0 ; 返回码：0 = 任务在
+  Pop $1 ; 输出（丢掉）
+  ${If} $0 == 0
+    DetailPrint "正在停止后台核心（不需登录也生效的那个）…"
+    nsExec::ExecToLog 'schtasks /end /tn "\Shangxian\Core"'
+  ${EndIf}
+!macroend
+
+; 卸载时删掉那个计划任务（升级不动它：exe 路径没变，任务接着用就行）。
+!macro SX_DELETE_TASK
+  ${If} $UpdateMode <> 1
+    nsExec::ExecToStack 'schtasks /query /tn "\Shangxian\Core"'
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+      DetailPrint "正在删除后台核心的启动任务…"
+      nsExec::ExecToLog 'schtasks /delete /tn "\Shangxian\Core" /f'
+    ${EndIf}
+  ${EndIf}
+!macroend
 
 ; 停掉应用负责的一切（隧道 + 它拉起的本机服务）；cli.exe 不在或应用没在跑就什么都不做。
 ; nsExec 会隐藏控制台窗口并等它退出；cli 侧有 15 秒硬上限（D5 S5.3），不会把安装器卡死。
@@ -110,7 +137,8 @@
 ; ---------- 4 个约定钩子（插入顺序与模板一致） ----------
 
 !macro NSIS_HOOK_PREINSTALL
-  !insertmacro SX_STOP_ALL          ; 先停隧道和本机服务，再让模板去处理 app.exe
+  !insertmacro SX_STOP_CORE        ; 先停后台核心（它会释放隧道和它拉起的服务）
+  !insertmacro SX_STOP_ALL         ; 再让 cli 收尾（应用自己跑的时候用得上）
   !insertmacro SX_STASH_AUTOSTART   ; 记下自启项
 !macroend
 
@@ -125,12 +153,15 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro SX_STOP_CORE
   !insertmacro SX_STOP_ALL
   !insertmacro SX_STASH_AUTOSTART
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
+    ; 后台核心的计划任务（D6）：不删的话，下次开机它会去拉一个已经被删掉的 exe
+    !insertmacro SX_DELETE_TASK
     !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
     Delete "$SMPROGRAMS\$AppStartMenuFolder\上线助手.lnk"
     Delete "$SMPROGRAMS\上线助手.lnk"

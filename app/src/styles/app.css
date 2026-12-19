@@ -448,6 +448,18 @@ body {
   color: var(--text-2);
 }
 
+/* 路径行尾的运行时长 / 重试倒计时：并进同一行，不再单独占一行 */
+.card-inline-meta {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-left: 8px;
+  font-size: 12.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
 .mono {
   font-family: var(--font-mono);
   font-size: 13px;
@@ -834,6 +846,27 @@ body {
   margin-top: 6px;
 }
 
+/* ---------- 服务器 SSH 保活引导（「云端服务器」页顶部折叠卡） ---------- */
+
+.keepalive-tip {
+  margin-bottom: 20px;
+}
+
+/* 折叠卡小标题自带复制按钮：和弹层里的「可选附加行」同款，去掉标签自带的下边距 */
+.keepalive-tip .optional-head .field-label {
+  margin-bottom: 0;
+}
+
+.keepalive-tip .log-view {
+  padding: 8px 10px;
+}
+
+.keepalive-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-strong);
+}
+
 .error-line {
   color: var(--st-error-fg);
   font-size: 12px;
@@ -945,6 +978,14 @@ body {
   color: var(--text-2);
   font-size: 13px;
   line-height: 1.6;
+}
+
+/* 全页只出现一次的服务器环境提示（apr1 兼容格式等） */
+.apr1-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 2px 0;
 }
 
 /* ---------- 访问保护状态（访问保护页） ---------- */

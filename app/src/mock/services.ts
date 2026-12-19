@@ -191,6 +191,7 @@ export const MOCK_TUNNELS: TunnelView[] = [
     status: "error",
     enabled: true,
     reason: "云端端口 15000 已被这台服务器上的其他隧道占用",
+    reasonCode: "remotePortBusy",
     access: [],
     hasPassword: false,
     serviceOk: false,

@@ -51,12 +51,15 @@ export function RetryLine({ tunnelId }: Props) {
   }
 
   if (tunnel.status === "disconnected") {
-    return (
-      <span className="retry-line">
-        {retryState === "stopped"
-          ? "重试已停止：请先点击「暂停」，再点击「开始发布」即可重新尝试"
-          : "已断开，将自动重试"}
+    return retryState === "stopped" ? (
+      <span
+        className="retry-line"
+        title="自动重试已停；先点「暂停」，再点「开始发布」就会重新尝试"
+      >
+        重试已停
       </span>
+    ) : (
+      <span className="retry-line">自动重试中</span>
     );
   }
 

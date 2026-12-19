@@ -1,0 +1,878 @@
+/* 路径图（2026-11 界面重排）
+   目的：用位置和连线说明「本机 → 云端 → 网址」，正常状态不再写解释句；
+   只有出问题时才在断口下面给一行原因 + 最多两个动作。
+   颜色一律用 tokens.css 的令牌；状态不许只靠颜色（形状/断口同时变）。 */
+
+/* 两个列表页比表单页宽一点：路径图要横向铺开才好读（窗口再宽也不会无限拉长） */
+.page.page-wide {
+  max-width: 900px;
+}
+
+/* ---------- 卡片头部 ---------- */
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.card-head .name {
+  font-size: 13.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-head .head-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* ---------- 三个节点 + 两条连线 ---------- */
+
+/* 三格两线用固定轨道：所有卡片的「本机 / 云端 / 网址」都从同一条竖线上开始，
+   不会因为一台端口是 3 位、另一台是 5 位就错开。 */
+.route {
+  display: grid;
+  /* 三格按比例分：窗口宽就一起变宽，窗口窄就一起收；所有卡片用同一套轨道，列永远对齐 */
+  grid-template-columns:
+    minmax(88px, 1fr) 38px minmax(112px, 1fr) 38px minmax(140px, 1.5fr);
+  align-items: stretch;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+.route-node {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  border-radius: var(--r-control);
+  padding: 4px 9px;
+  min-width: 0;
+  min-height: 52px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.route-node .role {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-2);
+  letter-spacing: 0.03em;
+}
+
+.route-node .value {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  line-height: 1.35;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.route-node .sub {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+
+
+/* 云端端口不抢戏：跟服务器名字写在同一行，字号降一档 */
+.route-node.cloud .sub {
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.route-node.cloud .mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+
+
+/* 网址是这张卡片里最会被读出来、贴出去的一串字：给它最重的字重 */
+.route-node.url .value {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+/* 这一端出了问题：边框变色，形状之外还有颜色提示（数字本身仍可读） */
+.route-node.bad {
+  border-color: color-mix(in srgb, var(--st-error) 45%, var(--border));
+  background: var(--st-error-bg);
+}
+
+.route-node.bad .value {
+  color: var(--st-error-fg);
+}
+
+/* 连线：实线=通、虚线=连中、断续=重连、断口=失败、点线=暂停 */
+.route-link {
+  position: relative;
+  display: flex;
+  align-items: center;
+  color: var(--st-running);
+}
+
+.route-link .bar {
+  width: 100%;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.route-link .bar::after {
+  content: "";
+  position: absolute;
+  right: 1px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-top: 2px solid currentColor;
+  border-right: 2px solid currentColor;
+  transform: translateY(-50%) rotate(45deg);
+  display: none;
+}
+
+/* 只有「在流」的两档才画箭头：断了还画箭头，等于一边说断一边说通 */
+.route-link[data-state="ok"] .bar::after,
+.route-link[data-state="busy"] .bar::after {
+  display: block;
+}
+
+.route-link[data-state="busy"],
+.route-link[data-state="down"] {
+  color: var(--st-connecting);
+}
+
+.route-link[data-state="busy"] .bar {
+  background: repeating-linear-gradient(
+    90deg,
+    currentColor 0 6px,
+    transparent 6px 11px
+  );
+  animation: route-flow 900ms linear infinite;
+}
+
+.route-link[data-state="down"] {
+  color: var(--st-disconnected);
+}
+
+.route-link[data-state="down"] .bar {
+  background: repeating-linear-gradient(
+    90deg,
+    currentColor 0 3px,
+    transparent 3px 9px
+  );
+}
+
+.route-link[data-state="error"] {
+  color: color-mix(in srgb, var(--st-error) 62%, var(--text-2));
+}
+
+.route-link[data-state="error"] .bar::after {
+  border-color: currentColor;
+}
+
+.route-link[data-state="idle"] {
+  color: var(--st-paused-fg);
+}
+
+.route-link[data-state="unlinked"] {
+  color: var(--text-2);
+  opacity: 0.5;
+}
+
+.route-link[data-state="unlinked"] .bar {
+  background: repeating-linear-gradient(
+    90deg,
+    currentColor 0 2px,
+    transparent 2px 8px
+  );
+}
+
+.route-link[data-state="idle"] .bar {
+  background: repeating-linear-gradient(
+    90deg,
+    currentColor 0 3px,
+    transparent 3px 8px
+  );
+}
+
+/* 断口：线中间一枚小圆牌，缺口是形状上的提示，不只靠颜色 */
+.route-link .cut {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--st-error-bg);
+  color: var(--st-error-fg);
+  border: 1px solid color-mix(in srgb, var(--st-error) 45%, var(--border));
+}
+
+.route-link .cut.confirm {
+  background: var(--st-connecting-bg);
+  color: var(--st-connecting-fg);
+  border-color: color-mix(in srgb, var(--st-connecting) 45%, var(--border));
+}
+
+@keyframes route-flow {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 14px 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .route-link[data-state="busy"] .bar {
+    animation: none;
+  }
+}
+
+/* 窄窗口：三个方块会挤，连线缩短、网址单独换行 */
+@media (max-width: 720px) {
+  /* 太窄时退回现在的上下堆叠：三格挤在一行会把网址压成两行 */
+  .route {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 8px;
+  }
+  .route-link {
+    flex: 0 0 34px;
+    height: 32px;
+  }
+  .route-node.url {
+    flex: 1 1 100%;
+  }
+}
+
+/* ---------- 网址上的门锁徽标 ---------- */
+
+.route-lock-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 3px;
+  min-width: 0;
+}
+
+.route-lock svg {
+  width: 11px;
+  height: 13px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.route-lock {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--text-2);
+  background: none;
+  border: 0;
+  padding: 0;
+  font-family: inherit;
+  text-align: left;
+  max-width: 100%;
+}
+
+.route-lock span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.route-lock.ok {
+  color: var(--st-running-fg);
+}
+
+.route-lock.warn {
+  color: var(--st-disconnected-fg);
+}
+
+.route-lock.danger {
+  color: var(--st-error-fg);
+}
+
+button.route-lock {
+  cursor: default;
+}
+
+button.route-lock:hover span {
+  text-decoration: underline;
+}
+
+/* 只在需要时出现的核对入口（待核对 / 核对失败） */
+/* 核对入口常驻但安静：卡片被鼠标停住或键盘走进去时才显形 */
+.route-check {
+  flex: none;
+  border: 0;
+  background: none;
+  padding: 0 2px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: default;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.card:hover .route-check,
+.card:focus-within .route-check,
+.route-check:focus-visible {
+  opacity: 1;
+}
+
+.route-check:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+/* ---------- 卡片脚注（只放数字） ---------- */
+
+.card-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+  min-height: 16px;
+}
+
+/* 没有数字可说的时候不要留一条空白（卡片高度全看这条） */
+.card-foot:empty {
+  display: none;
+}
+
+.card-foot .right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.card-foot .num {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 出问题时的原因条 ---------- */
+
+/* ---------- 出问题时的原因条 ---------- */
+
+/* 旧的满宽修复带改成贴在断口下面的小块：圆角、不贴边、有原因的才出现 */
+.card .fix-ribbon {
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  border-top: 0;
+  border-radius: var(--r-control);
+  align-items: center;
+}
+
+.card .fix-ribbon .fix-text {
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reason-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: var(--r-control);
+  background: var(--st-error-bg);
+  color: var(--st-error-fg);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.reason-line.warn {
+  background: var(--st-connecting-bg);
+  color: var(--st-connecting-fg);
+}
+
+.reason-line.ok {
+  background: var(--st-running-bg);
+  color: var(--st-running-fg);
+}
+
+.reason-line .text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reason-line .actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.reason-line .btn {
+  border-color: currentColor;
+  color: inherit;
+  background: transparent;
+}
+
+.reason-line .btn:hover {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.reason-line .link-btn {
+  color: inherit;
+}
+
+/* ---------- 本机服务卡：端口是主角 ---------- */
+
+.svc-body {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+.port-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  flex: none;
+  padding: 4px 9px;
+  border-radius: var(--r-control);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 18px;
+  line-height: 1.2;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.port-chip .label {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.port-chip[data-tone="idle"] {
+  color: var(--text-2);
+}
+
+.port-chip[data-tone="bad"] {
+  border-color: color-mix(in srgb, var(--st-error) 45%, var(--border));
+  background: var(--st-error-bg);
+  color: var(--st-error-fg);
+}
+
+.port-chip[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--st-disconnected) 45%, var(--border));
+  background: var(--st-disconnected-bg);
+  color: var(--st-disconnected-fg);
+}
+
+.svc-prog {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.svc-prog .k {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.svc-prog .v {
+  font-size: 12.5px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.svc-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: none;
+}
+
+.svc-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.svc-foot .right {
+  margin-left: auto;
+}
+
+/* ---------- 真开关（外观是滑块，底层是 checkbox，键盘照样能用） ---------- */
+
+.sw-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  cursor: default;
+  user-select: none;
+  position: relative;
+}
+
+.sw-toggle input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  margin: 0;
+}
+
+.sw-track {
+  width: 26px;
+  height: 15px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  position: relative;
+  flex: none;
+  transition: background 120ms ease;
+}
+
+.sw-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: #fff;
+  transition: left 120ms ease;
+}
+
+.sw-toggle input:checked + .sw-track {
+  background: var(--st-running);
+}
+
+.sw-toggle input:checked + .sw-track::after {
+  left: 13px;
+}
+
+.sw-toggle input:focus-visible + .sw-track {
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.sw-toggle input:disabled + .sw-track {
+  opacity: 0.45;
+}
+
+.sw-toggle:has(input:checked) {
+  color: var(--text);
+}
+
+/* ---------- 设置页：标题 + 控件，不写解释句 ---------- */
+
+.set-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 44px;
+}
+
+.set-row .set-label {
+  font-size: 13.5px;
+  flex: none;
+  min-width: 96px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.set-row .set-body {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-control);
+  overflow: hidden;
+}
+
+.seg > button {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 10px;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}
+
+.seg > button + button {
+  border-left: 1px solid var(--border-strong);
+}
+
+.seg > button:hover {
+  background: var(--row-hover);
+  color: var(--text);
+}
+
+.seg > button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.theme-pick {
+  display: flex;
+  gap: 8px;
+}
+
+.theme-opt {
+  width: 84px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-control);
+  overflow: hidden;
+  padding: 0;
+  background: var(--bg-card);
+  cursor: default;
+}
+
+.theme-opt .swatch {
+  height: 26px;
+  display: block;
+}
+
+.theme-opt .cap {
+  font-size: 12px;
+  color: var(--text-2);
+  text-align: center;
+  padding: 3px 0;
+  border-top: 1px solid var(--border);
+}
+
+.theme-opt[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.range-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-control);
+  padding: 3px 8px 3px 6px;
+  background: var(--bg);
+  color: var(--text-2);
+}
+
+.range-chip .ico-svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  fill: none;
+  stroke: var(--text-2);
+  stroke-width: 1.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.range-chip input {
+  border: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text);
+  padding: 0;
+  width: 78px;
+}
+
+.range-chip input:disabled {
+  color: var(--text-3);
+}
+
+.range-chip .arr {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.range-chip .gap-value {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.path-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 9px;
+  border-radius: var(--r-control);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tag {
+  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--st-paused-bg);
+  color: var(--st-paused-fg);
+  flex: none;
+}
+
+.tag.ok {
+  background: var(--st-running-bg);
+  color: var(--st-running-fg);
+}
+
+/* ---------- 侧栏的状态点（取代「发布中 2 · 断开 2」这行字） ---------- */
+
+.nav-states {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-states .item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nav-states .dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+}
+
+/* 断开用警告图形 + 数字：不只靠颜色也能看出这一项是坏的 */
+.nav-states .warn {
+  color: var(--st-error-fg);
+}
+
+.nav-states .warn-glyph {
+  font-size: 10px;
+  line-height: 1;
+}
+
+/* ---------- 服务器卡：账号、密钥、站点目录都是小徽标 ---------- */
+
+.server-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.server-line .chip-mono {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 保活提示：一行 + 可展开 ---------- */
+
+.keepalive-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-card);
+  margin-bottom: 12px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.keepalive-line .title {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.keepalive-line .actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.keepalive-body {
+  padding: 0 14px 14px;
+  margin: -12px 0 12px;
+  border: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 var(--r-card) var(--r-card);
+  background: var(--bg-card);
+}

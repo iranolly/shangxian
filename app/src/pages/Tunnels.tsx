@@ -1,5 +1,5 @@
 // 发布隧道页（D4 §3.8 重写；2026-10-12 起「访问保护」页合并到本页）：
-// 列表工具条（搜索 / 筛选 / 排序 / 分组）+ 批量模式 + 卡片增强（含访问保护状态与「访问记录」）；
+// 列表工具条（搜索 / 筛选 / 分组）+ 批量模式 + 卡片增强（含访问保护状态与「访问记录」）；
 // 数据一律从 store 读。
 //
 // 兼容说明：App.tsx（外壳 lane）仍然在传旧 props；这里接收但只借用 onNavigate，
@@ -27,7 +27,6 @@ import {
   clearListFilters,
   setBulkMode,
   setTunnelPrefs,
-  TUNNEL_SORTS,
   TUNNEL_FILTERS,
   useBulkMode,
   useTunnelPrefs,
@@ -184,11 +183,10 @@ export function TunnelsPage({ onNavigate, intent, onIntentDone }: Props = {}) {
   );
 
   return (
-    <div className="page">
+    <div className="page page-wide">
       <header className="page-head">
         <div>
           <h1 className="page-title">发布隧道</h1>
-          <p className="page-sub">把本机服务接入云端；每条都可添加访问保护。</p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <button
@@ -209,7 +207,6 @@ export function TunnelsPage({ onNavigate, intent, onIntentDone }: Props = {}) {
       {total === 0 ? (
         <div className="empty">
           <p className="empty-title">还没有发布任何隧道</p>
-          <p className="empty-text">分享到公网后，在外部用手机也能打开。</p>
           <button className="btn btn-primary" title="发布第一条隧道" onClick={() => setWizard({})}>
             + 发布
           </button>
@@ -221,16 +218,15 @@ export function TunnelsPage({ onNavigate, intent, onIntentDone }: Props = {}) {
             shown={visibleIds.length}
             total={total}
             filters={filters}
-            sorts={TUNNEL_SORTS}
             groupLabel="按服务器分组"
             bulkMode={bulkMode}
             onToggleBulk={toggleBulk}
           />
 
+          
           {visibleIds.length === 0 ? (
             <div className="empty">
               <p className="empty-title">没有符合条件的隧道</p>
-              <p className="empty-text">请更换关键词，或清空筛选条件。</p>
               <button
                 className="btn btn-primary"
                 onClick={() => clearListFilters("tunnels")}
@@ -417,3 +413,5 @@ function RemoveTunnelConfirm({ id, onClose }: { id: string; onClose(): void }) {
     />
   );
 }
+
+

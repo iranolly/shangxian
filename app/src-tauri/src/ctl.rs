@@ -64,6 +64,8 @@ pub(crate) struct Ctx {
     /// 启动自检：子进程保底清理可用吗（D2 §6.5）。
     pub job_guard_ok: bool,
     pub job_guard_error: Option<String>,
+    /// 本进程的身份（D6 §3.2）：决定命令是自己干还是转发给常驻核心。
+    pub mode: crate::mode::AppMode,
 }
 
 impl Ctx {
@@ -2621,10 +2623,32 @@ pub(crate) fn dispatch(ctx: &Ctx, method: &str, params: &Value) -> Result<Value,
         }
         "get_autostart" => Ok(json!({"enabled": crate::autostart_enabled()})),
         "set_autostart" => {
+            // 会话 0 里的常驻核心没法弹 UAC（没人点），这条只能由桌面壳做（D6 §3.10）。
+            if crate::mode::is_daemon() {
+                return Err(
+                    "开机自启开关要在桌面上点：建/删计划任务需要你确认一次管理员授权".to_string(),
+                );
+            }
             let enabled = need_bool(params, "enabled")?;
-            crate::apply_autostart(enabled).map(|_| json!({"ok": true}))
+            crate::apply_autostart(enabled, &ctx.data_dir).map(|_| json!({"ok": true}))
         }
         "get_data_dir" => Ok(json!({"path": default_data_dir().display().to_string()})),
+        // 无人登录期间攒下的通知（D6 §3.6）：界面上线后调它补报一次，取完推进水位。
+        "get_pending_notices" => {
+            let consume = params
+                .get("consume")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(crate::notify::pending_notices(&ctx.data_dir, consume))
+        }
+        // 弹一条测试通知。常驻核心里弹不出来（会话 0 没人看得见），给一句人话。
+        "test_notification" => {
+            if crate::mode::is_daemon() {
+                Err("常驻核心在后台运行，弹不出通知；登录后界面会补报这段时间发生的事".to_string())
+            } else {
+                Err("测试通知要在界面上点（这条命令只给桌面壳用）".to_string())
+            }
+        }
         "get_recovery_state" => Ok(to_json(&crate::recovery::current_state(&ctx.data_dir))),
         "clear_recovery_state" => {
             // 「继续自动恢复」：清计数 + 重新登记 + 把开关文件改回开。
@@ -2667,6 +2691,20 @@ pub(crate) fn dispatch(ctx: &Ctx, method: &str, params: &Value) -> Result<Value,
 
 /// 删除结果统一形状（D2 §10.2）。core 的返回结构用 serde 序列化后按键取值，
 /// 名字对不上也不会炸，只会少字段。
+/// 界面命令的统一入口（D6 §4.2 里那个「缝」）。
+///
+/// - 内嵌 / 常驻核心：本地直接执行（`dispatch`）；
+/// - 客户端模式：转发给正在跑的核心——走的是和 `cli.exe` 完全同一套协议，
+///   所以「界面能改的、命令行也能改」，不会出现两套行为。
+pub(crate) fn call(ctx: &Ctx, method: &str, params: &Value) -> Result<Value, String> {
+    if ctx.mode == crate::mode::AppMode::Client {
+        let info = shangxian_core::ctl::read_ctl_info(&ctx.data_dir)
+            .ok_or_else(|| shangxian_core::ctl::APP_NOT_RUNNING.to_string())?;
+        return shangxian_core::ctl::request(&info, method, params);
+    }
+    dispatch(ctx, method, params)
+}
+
 pub(crate) fn dispatch_delete_result(kind: &str, info: &impl serde::Serialize) -> Value {
     let v = to_json(info);
     let token = v
@@ -3241,6 +3279,67 @@ fn setup_passwordless(ctx: &Ctx, params: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 造一个能用的 Ctx（不碰真实数据目录，也不抢全局锁）。
+    fn test_ctx(dir: &std::path::Path, mode: crate::mode::AppMode) -> Ctx {
+        let _ = std::fs::create_dir_all(dir);
+        let guardian = Arc::new(Mutex::new(Guardian::new(
+            AppConfig::default(),
+            dir.join("config.json"),
+            dir.join("logs"),
+            Arc::new(shangxian_core::log::NullReporter),
+        )));
+        Ctx {
+            guardian,
+            state: Arc::new(StateStore::load(dir)),
+            events: Arc::new(EventLog::new(dir)),
+            data_dir: dir.to_path_buf(),
+            started_at: 0,
+            job_guard_ok: true,
+            job_guard_error: None,
+            mode,
+        }
+    }
+
+    /// 客户端模式的转发（D6 §4.2 那个「缝」的验收）。
+    ///
+    /// 真的起一个控制通道当「核心」，再从一个「客户端」Ctx 调一次——这条路径就是
+    /// 界面在客户端模式下发出每条命令时走的路，必须真能连上、真能拿到结果。
+    #[test]
+    fn client_mode_forwards_to_the_core() {
+        let dir = std::env::temp_dir().join(format!(
+            "sx-ctl-forward-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // ① 「核心」：真实 Ctx + 真的控制通道
+        spawn(test_ctx(&dir, crate::mode::AppMode::Daemon));
+        let mut ready = false;
+        for _ in 0..100 {
+            if shangxian_core::ctl::read_ctl_info(&dir).is_some() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(ready, "核心应该写出 ctl.json");
+
+        // ② 客户端：同一条命令走转发，能拿到结果
+        let client = test_ctx(&dir, crate::mode::AppMode::Client);
+        let value = call(&client, "ping", &json!({})).expect("客户端模式应该能转发到核心");
+        assert!(value.is_object() || value.is_null(), "ping 的返回：{value}");
+
+        // ③ 内嵌模式不走转发（本地直接执行，不依赖 ctl.json）
+        let embedded = test_ctx(&dir, crate::mode::AppMode::Embedded);
+        assert!(call(&embedded, "ping", &json!({})).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn version_compare_only_numeric_parts() {

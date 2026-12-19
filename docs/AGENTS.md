@@ -56,6 +56,8 @@ echo "$CLI"
 
 ## 1. 铁律（先读，再动手）
 
+> **不许杀用户的任何进程。** 包括 `app.exe`、它拉起的本机服务，以及用户自己的 `node` / `python` / 桌面程序。`taskkill`、`Stop-Process`、`pskill`、WMI `Terminate` 都算。需要谁退出时**先问用户**，说清为什么要退、退了什么会断、大约多久，得到明确同意再动手。为什么写这么重：2026-11 有人用 `taskkill /F /T` 强杀 `app.exe` 打包，`/T` 把应用看护着的本机服务一起带走了，用户的站点和后台程序当场断开。
+
 | # | 规则 | 为什么 / 后果 |
 |---|---|---|
 | 0 | **缺信息先问用户，不要照抄示例、不要自己编**。每一项参数只有两个合法来源：用户明确说的，或命令输出里查到的。示例里的域名、端口、账号、密码、路径**全是占位**。缺以下任何一项就先停下、一次问清，拿到答复再动手：① 域名（`--url`）② 云端端口（`--remote-port`）③ 服务器地址 / 登录账号 / 配免密时要用的登录密码 ④ 访问用户名 / 访问密码 ⑤ 本机端口 ⑥ 服务的启动命令（程序 / 参数 / 工作目录）⑦ 这次要动的具体是哪条隧道 / 服务 / 服务器 | 自编参数会把用户的服务内容发到公网、占错端口、改乱配置，最后都要人收拾。问清楚是最省事的路 |
@@ -63,7 +65,7 @@ echo "$CLI"
 | 2 | 删除本机服务 / 服务器前，先看有没有隧道引用 | 应用会拒绝并列出是哪几条。**不要绕过**（不要手改 config.json 硬删） |
 | 3 | 访问密码只在「设置时」出现一次，只存加密结果（优先 bcrypt `$2y$…`；服务器 nginx 验不了时自动用兼容格式 `$apr1$…`）；加密在**本机**算好，服务器不用装任何东西；配免密的登录密码只在内存里用一次 | 密码不落盘、不进日志。不要把明文密码写进 config.json、日志、`cli call` 的参数里；传给命令行时优先走标准输入（`echo 密码 \| cli server hash-password ...`） |
 | 4 | 云端只做「普通 sshd + nginx」，而且**只动站点配置** | 不替用户装任何软件（包括 fail2ban）、不改服务器 sshd 配置；**永不碰全局 `nginx.conf`**（要改 `http{}` 的东西，比如 `limit_req_zone`/`limit_req`，默认只出文案和强警告，不生成、不自动下发）。应用也永远不会自动写服务器上的 nginx 配置或自动 reload——片段一律由人粘贴 |
-| 5 | 应用退出 = 所有隧道停止；本机服务保活（继续跑） | 隧道跟应用走，别人立刻访问不了。但应用启动的本地服务不会跟着退，下次打开应用会按端口认领。不要用「杀掉应用」当重启手段 |
+| 5 | 应用退出 = 所有隧道停止；本机服务保活（继续跑） | 隧道跟应用走，别人立刻访问不了。但应用启动的本地服务不会跟着退，下次打开应用会按端口认领。不要用「杀掉应用」当重启手段——**退出应用必须由用户自己点，或先问过他** |
 | 6 | 隧道 `paused` = 别人访问不了 | 不确定要不要停，先问 |
 | 7 | 端口写死、冲突报错，不自动漂移 | 改了云端端口必须重新贴 nginx 配置，否则 nginx 还指向老端口 |
 | 8 | 只读命令可以随时跑；写命令（add/edit/start/stop/remove/setup-key）先想清楚再跑 | 写命令会立刻改用户的真实配置并落盘 |
@@ -1004,8 +1006,10 @@ cli call set_notify_enabled '{"enabled":false}' --json       # → {"ok":true,"r
 | `set_notify_enabled` | 开关掉线通知 | `{enabled}` |
 | `get_notify_quiet` | 免打扰时段设置 | `{}` |
 | `set_notify_quiet` | 设置免打扰时段 | `{enabled, start, end}`（`HH:MM`） |
-| `get_autostart` | 开机自启开着吗 | `{}` |
+| `get_autostart` | 开机自启（不用登录也生效的那种）开着吗 | `{}` |
 | `set_autostart` | 开关开机自启 | `{enabled}` |
+
+> ⚠️ `set_autostart` 会**弹一次管理员授权**（Windows 的 UAC 框）才能建/删计划任务，而且**在无人值守时不要调**：没人在电脑前点授权，它只能超时失败；常驻核心里调这条会直接给人话拒绝。想批量部署请用安装器或手动 `app.exe --install-task`（同样需管理员）。
 | `get_data_dir` | 配置文件夹在哪 | `{}` |
 | `get_recovery_state` | 崩溃自动恢复的状态 | `{}` |
 | `clear_recovery_state` | 崩溃自动恢复计数清零、重新启用 | `{}` |
@@ -1101,7 +1105,7 @@ cli call get_public_ip '{}' --json
 ```
 
 > - `check.status`：`ok` / `drift` / `error` / `unknown`；`drift` 时看 `driftFields`（`conf` / `password` / `ip` / `allowIps` / `htpasswd`）。
-> - `https` 里 `enabled` = 云端有没有 443 + ssl；`certDays` = 证书剩余天数；`redirect80` = 80 是否跳 https（302/307 会带警告「临时跳转，建议改用 301」）；`serverMatch` = `matched` / `single` / `none`。
+> - `https` 里 `enabled` = 云端有没有 443 + ssl；`certDays` = 证书剩余天数（0 = 还剩不到一天）；`certExpired` = 证书是否真的已过期（只有 true 才提示；旧缓存里没有这个字段）；`redirect80` = 80 是否跳 https（302/307 会带警告「临时跳转，建议改用 301」）；`serverMatch` = `matched` / `single` / `none`。
 > - `port.bound`：`loopback`（只绑回环，安全）/ `exposed`（对着公网，危险）/ `missing` / `unknown`。
 > - `env.panel`：`bt`（宝塔）/ `xp`（小皮）/ `none` / `unknown`；`env.web`：`nginx` / `apache` / `both` / `none` / `unknown`。
 > - `audit`：`available`（有没有读到访问日志）、`path`、`window`（默认 1000 行）、`count401`/`count403`、`topIps`（最多前 5 个）、`entries`（最多 30 条样本：`{ip,time,method,path,status,bytes,raw}`）、`truncated`、`skipReason`；计数是「最近 N 行」的近似值。
@@ -1721,7 +1725,7 @@ cli config import 备份.json --mode replace --yes     # 整份替换（先自�
 | 8 | `watch`/`autostart` 两种写法都行 | `service add` 是开关（不带值）；`service edit` 不带值 = 开、`--watch false` = 关、不传 = 不动 |
 | 9 | 密码不要进命令行 | `server setup-key`、`server hash-password` 走 stdin（交互输也不回显）；`tunnel add/edit --access-password` 会短暂出现在本机命令行，agent 优先用配方 3 的方式 B |
 | 10 | 写命令立刻落盘 | 应用会把 config.json 原子替换；界面和 CLI 看到的是同一份状态（同一个 Guardian） |
-| 11 | 应用退出 = 隧道全停；本机服务保活 | 不要把「应用不在跑」当成「隧道照跑」。离线时状态是 `unknown`，不是 `running`。本机服务相反：应用退出/崩溃/强杀后它们继续跑，下次打开应用按端口认领（只按端口探测，不做归属核对）；想一并停掉用托盘「退出并停止全部本地服务」（停应用自己这次启动的整棵进程树 + 能按程序路径核对出归属的认领进程；核对不过的，如启动程序填成包装脚本、实际监听者是子进程，会保留并弹通知告知几个没停） |
+| 11 | 应用退出 = 隧道全停；本机服务保活 | 不要把「应用不在跑」当成「隧道照跑」。离线时状态是 `unknown`，不是 `running`。本机服务相反：应用退出/崩溃/强杀后它们继续跑，下次打开应用按端口认领（只按端口探测，不做归属核对）；要停哪台就用 `cli service stop <id>` 一台一台停，并先问过用户——托盘里已经没有「一键停全部」的入口了（2026-11 去掉，它会连用户正在用的程序一起关） |
 | 12 | 单实例 | 再开一个 app 实例只会把已有窗口显示出来，不会起第二份看护；`cli app start` 已运行时会立刻返回 |
 | 13 | debug 版 app.exe 不能单独分发 | 现在 `target/debug/app.exe` 是 dev 构建，会去连 `http://localhost:1420`。给别人装要在项目根目录跑 `bash build-release.sh`（先编 cli 再打包，只出 NSIS `.exe`，不出 `.msi`）；不要在 `app` 目录单独 `npm run tauri build`（缺 sidecar 会失败） |
 | 14 | 安装版主程序名 | `tauri.conf.json` 的 `productName` 是 `Shangxian`，安装后 exe 可能叫 `Shangxian.exe`；`cli app start` 已同时找 `app.exe` / `Shangxian.exe` / `上线助手.exe`（2026-10-11 已加），三个都不在就请用户手动打开 |

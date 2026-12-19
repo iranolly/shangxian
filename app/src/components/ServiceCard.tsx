@@ -1,15 +1,17 @@
-// 一张本机服务卡片（D4 §3.3 相关）：状态三件套 + 健康徽标 + 看护/自启开关 + 修复带 + 批量勾选。
+// 一张本机服务卡片（2026-11 重排）：端口是主角，程序名贴在旁边，
+// 看护 / 开机自启是两个真开关（滑块），发布到几条隧道用「N 条隧道 →」表示。
 // 卡片只收稳定 props，实体字段自己从 store 订阅。
 
 import { memo } from "react";
 
-import { SERVICE_STATUS_META, type ServiceStatus } from "../copy/status";
+import type { ServiceView } from "../api";
+import { SERVICE_STATUS_META } from "../copy/status";
 import { actions } from "../store/actions";
 import { usePending } from "../store/pendingStore";
 import { useService } from "../store/useStore";
+import "../styles/route.css";
 import { FixRibbon } from "./card/FixRibbon";
 import { MenuButton } from "./card/Menu";
-import { formatDay } from "./card/time";
 import { toggleSelect, useIsSelected } from "./list/listPrefs";
 
 interface Props {
@@ -19,6 +21,8 @@ interface Props {
   onEdit(id: string): void;
   onLogs(id: string): void;
   onRemove(id: string): void;
+  /** 点「N 条隧道 →」：跳到发布隧道页 */
+  onOpenTunnels?: () => void;
 }
 
 /** 从完整路径里取程序名，卡片上只显示名字就够了 */
@@ -27,72 +31,37 @@ function baseName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
-/**
- * 健康徽标只说有用的话：
- * - 在跑：说端口通不通；
- * - 没在跑：端口不通是废话，不显示；端口上还有别的程序在听 = 被占用，要提醒。
- */
-function healthChip(service: {
-  status: ServiceStatus;
-  health?: "up" | "down" | "unknown";
-}) {
-  const isUp =
-    service.status === "starting" ||
-    service.status === "running" ||
-    service.status === "not_listening";
-  if (!isUp) {
-    if (service.health === "up") {
-      return (
-        <span
-          className="chip health occupied"
-          title="该服务未运行，但端口上已有程序在监听；点击「启动」可能启动失败，请先确认端口占用情况"
-        >
-          端口被占用
-        </span>
-      );
-    }
-    return null;
-  }
-  if (service.status === "starting") {
-    // 状态词已经说「正在启动」，等探测结果出来再显示端口状态
-    return null;
-  }
-  if (service.health === "down") {
-    return (
-      <span className="chip health down" title="程序正在运行，但端口无法连接">
-        端口不通
-      </span>
-    );
-  }
-  if (service.health === "up") {
-    return (
-      <span className="chip health up" title="本机端口可连接">
-        ✓ 端口监听中
-      </span>
-    );
-  }
-  return null;
+/** 端口方块的语气：坏状态自己变色，形状（等宽大号数字）不变 */
+function portTone(service: ServiceView): "bad" | "warn" | "idle" | undefined {
+  if (service.status === "failed" || service.status === "not_listening") return "bad";
+  if (service.status === "running" && service.health === "down") return "warn";
+  if (service.status === "stopped" || service.status === "starting") return "idle";
+  return undefined;
 }
 
-function ServiceCardInner({ serviceId, selectable, onStop, onEdit, onLogs, onRemove }: Props) {
-  const service = useService(serviceId);
+function ServiceCardInner(props: Props) {
+  const service = useService(props.serviceId);
+  if (!service) return null;
+  return <ServiceBody service={service} {...props} />;
+}
+
+function ServiceBody({ service, ...props }: Props & { service: ServiceView }) {
+  const { serviceId, selectable, onStop, onEdit, onLogs, onRemove, onOpenTunnels } = props;
   const pending = usePending(`service:${serviceId}`);
   const selected = useIsSelected("services", serviceId);
-
-  if (!service) return null;
   const meta = SERVICE_STATUS_META[service.status];
   // 没填启动程序 = 只监控：看护 / 开机自启都用不上
   const noLaunch = !service.launchExe;
-  const isBad = service.status === "not_listening" || service.status === "failed";
-  // 「正在跑」的三种状态（启动中/在跑/端口不通）都显示「停止」
   const isUp =
     service.status === "starting" ||
     service.status === "running" ||
     service.status === "not_listening";
+  /** 没在跑，但端口上已经有别的程序在听 */
+  const occupied = !isUp && service.health === "up";
 
   return (
     <article className="card" data-pending={pending ? "true" : undefined}>
-      <div className="card-row1">
+      <div className="card-head">
         {selectable ? (
           <label className="select-box">
             <input
@@ -105,17 +74,11 @@ function ServiceCardInner({ serviceId, selectable, onStop, onEdit, onLogs, onRem
         ) : null}
         <span className={`dot ${service.status}`} aria-hidden="true" />
         <span className={`status-word ${service.status}`}>{meta.word}</span>
-        <span className="service-name">{service.name}</span>
-        <span className="card-badges">
-          {healthChip(service)}
-          {service.logOverflowed ? (
-            <span className="chip warn" title="程序日志过多，仅保留最近一部分；归档可在查看日志时切换">
-              日志仅保留最近一段
-            </span>
-          ) : null}
+        <span className="name" title={service.note ? `${service.name} · ${service.note}` : service.name}>
+          {service.name}
         </span>
-        <span className="card-actions">
-          {!service.launchExe ? null : isUp ? (
+        <span className="head-right">
+          {noLaunch ? null : isUp ? (
             <button
               className="btn btn-ghost btn-sm"
               disabled={pending}
@@ -129,6 +92,7 @@ function ServiceCardInner({ serviceId, selectable, onStop, onEdit, onLogs, onRem
               className="btn btn-primary btn-sm"
               disabled={pending}
               aria-busy={pending}
+              title={occupied ? "端口上已有别的程序在监听，启动可能失败" : undefined}
               onClick={() => actions.serviceStart(serviceId)}
             >
               {pending ? "启动中…" : "启动"}
@@ -151,64 +115,72 @@ function ServiceCardInner({ serviceId, selectable, onStop, onEdit, onLogs, onRem
         </span>
       </div>
 
-      <div className="card-row2">
-        <span>
-          本机端口 <span className="mono">{service.localPort}</span>
-        </span>
-        <span aria-hidden="true">·</span>
-        {service.launchExe ? (
-          <span>启动程序 {baseName(service.launchExe)}</span>
-        ) : (
-          <span>仅监控，不启动程序</span>
-        )}
-        {service.note ? (
-          <>
-            <span aria-hidden="true">·</span>
-            <span>{service.note}</span>
-          </>
-        ) : null}
-      </div>
-
-      <div className="card-row3">
-        <label className="switch" title={noLaunch ? "未填写启动程序，无法使用" : undefined}>
-          <input
-            type="checkbox"
-            checked={service.watch}
-            disabled={noLaunch || pending}
-            onChange={(e) => actions.serviceToggleWatch(serviceId, e.target.checked)}
-          />
-          看护
-        </label>
-        <label className="switch" title={noLaunch ? "未填写启动程序，无法使用" : undefined}>
-          <input
-            type="checkbox"
-            checked={service.autostart}
-            disabled={noLaunch || pending}
-            onChange={(e) => actions.serviceToggleAutostart(serviceId, e.target.checked)}
-          />
-          开机自启
-        </label>
-        <span className="card-foot" title={service.tunnelNames.join("、") || undefined}>
-          {service.tunnelCount > 0 ? `已发布到 ${service.tunnelCount} 条隧道` : "尚未发布"}
-        </span>
-      </div>
-
-      {!isBad && service.lastFailure ? (
-        <div className="card-note">
-          <span className="uber-small">
-            上次失败（{formatDay(service.lastFailure.ts)}）：{service.lastFailure.reason}
-          </span>
-        </div>
-      ) : null}
-
-      {noLaunch ? (
-        <p
-          className="hint card-no-launch"
-          title="未填写启动程序时，「看护」和「开机自启」无法使用。如需使用，请点击「⋯」→「编辑本机服务」填写启动程序"
+      <div className="svc-body">
+        <span
+          className="port-chip"
+          data-tone={portTone(service)}
+          title={
+            service.status === "running" && service.health === "up"
+              ? "这个端口能连上"
+              : service.status === "running" && service.health === "down"
+                ? "程序在跑，但端口连不上"
+                : undefined
+          }
         >
-          仅监控，不启动程序
-        </p>
-      ) : null}
+          <span className="label">端口</span>
+          {service.localPort}
+        </span>
+
+        <span className="svc-prog">
+          <span className="v" title={service.launchExe ?? undefined}>
+            {noLaunch ? "只看状态，不启动" : baseName(service.launchExe ?? "")}
+          </span>
+        </span>
+
+        {occupied ? <span className="tag">端口被占用</span> : null}
+        {service.logOverflowed ? <span className="tag">日志已分段</span> : null}
+
+        <div className="svc-right">
+          <label
+            className="sw-toggle"
+            title={noLaunch ? "未填写启动程序，无法使用" : "发现掉线时自动重启"}
+          >
+            <input
+              type="checkbox"
+              checked={service.watch}
+              disabled={noLaunch || pending}
+              onChange={(e) => actions.serviceToggleWatch(serviceId, e.target.checked)}
+            />
+            <span className="sw-track" />
+            <span>看护</span>
+          </label>
+          <label
+            className="sw-toggle"
+            title={noLaunch ? "未填写启动程序，无法使用" : "开机时一并启动这个程序"}
+          >
+            <input
+              type="checkbox"
+              checked={service.autostart}
+              disabled={noLaunch || pending}
+              onChange={(e) => actions.serviceToggleAutostart(serviceId, e.target.checked)}
+            />
+            <span className="sw-track" />
+            <span>开机自启</span>
+          </label>
+
+          {service.tunnelCount > 0 ? (
+            <button
+              className="link-btn tunnel-count"
+              title={service.tunnelNames.join("、")}
+              onClick={onOpenTunnels}
+            >
+              {service.tunnelCount} 条隧道 →
+            </button>
+          ) : (
+            <span className="tag">未发布</span>
+          )}
+        </div>
+      </div>
 
       <FixRibbon serviceId={serviceId} onLogs={onLogs} onEditPort={onEdit} />
     </article>

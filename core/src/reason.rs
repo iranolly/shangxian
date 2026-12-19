@@ -176,7 +176,9 @@ impl ReasonCode {
             }
             ReasonCode::DnsFail => "服务器地址无法解析：域名可能写错，或本机网络/DNS 异常",
             ReasonCode::KeyUnusable => "密钥文件不可用：请重新用密码配置一次免密登录，或核对密钥路径",
-            ReasonCode::RemotePortBusy => "云端端口已被其他程序占用：请更换一个云端端口后重试",
+            ReasonCode::RemotePortBusy => {
+                "云端端口被别的会话占用（常见于上次连接的残留）：稍后会自动重试，也可换个云端端口"
+            }
             ReasonCode::ConnReset => {
                 "服务器断开了连接：可能是网络抖动或服务器限流，稍后将自动重连"
             }
@@ -201,7 +203,7 @@ impl ReasonCode {
                 "这份设置由新版「上线助手」保存（版本 {found}），当前版本仅支持到 {supported}。请先升级到最新版再打开；设置文件未被修改"
             }
             ReasonCode::CleanupFail => {
-                "云端残留连接未清理干净：下次将自动重试；若反复出现，请手动检查"
+                "云端残留连接没清掉：旧的 SSH 会话还占着端口，本机权限看不到它的进程号"
             }
             ReasonCode::StartFail => "本机服务启动失败：{原因}",
             ReasonCode::CrashLoop => "连续启动失败，已停止自动重试；点击「启动」可再试一次",
@@ -252,7 +254,7 @@ impl ReasonCode {
             ReasonCode::ServiceMissing => Some("恢复服务或删除隧道"),
             ReasonCode::ConfigUntrusted => Some("修复配置或恢复备份"),
             ReasonCode::ConfigUnsupported => Some("升级应用"),
-            ReasonCode::CleanupFail => Some("稍后重试"),
+            ReasonCode::CleanupFail => Some("服务器上结束陈旧的 sshd 会话"),
             ReasonCode::StartFail => Some("查看程序日志/路径"),
             ReasonCode::CrashLoop => Some("修复程序后点击启动"),
             ReasonCode::Hung => Some("看护开启时会自动重启"),
@@ -318,11 +320,22 @@ impl ReasonCode {
         {
             return Some(ReasonCode::NetTimeout);
         }
-        if has("no such file") || has("identity file") {
-            return Some(ReasonCode::KeyUnusable);
-        }
+        // 「远端端口绑不上」必须排在密钥判定之前：ssh 一直带 `-v`，输出里每次都有
+        // `get_agent_identities: ... No such file or directory`、`identity file ... type -1`
+        // 这类样板行，宽关键字会把「端口被占」误判成「密钥不可用」（真机踩过：云端被旧
+        // SSH 会话占着，界面却提示「密钥文件不可用」，把人往错方向引）。
         if has("remote port forwarding failed") {
             return Some(ReasonCode::RemotePortBusy);
+        }
+        // 密钥问题只看明确措辞，不能用会被样板行命中的宽关键字。
+        if has("no such identity")
+            || has("not accessible")
+            || has("invalid format")
+            || has("error in libcrypto")
+            || has("bad permissions")
+            || has("unprotected private key")
+        {
+            return Some(ReasonCode::KeyUnusable);
         }
         if has("connection closed by remote host") || has("connection reset by peer") {
             return Some(ReasonCode::ConnReset);
@@ -431,6 +444,35 @@ mod tests {
             assert_eq!(ReasonCode::from_ssh_exit(tail, 255), *want);
         }
         assert_eq!(ReasonCode::from_ssh_text("everything is fine"), None);
+        // 真机现场（2026-10-18）：ssh 一直带 -v，尾部既有 agent/identity 样板行，又有
+        // 「远端端口绑不上」的错——必须归成端口被占，不能归成密钥不可用。
+        let real_tail = concat!(
+            "debug1: get_agent_identities: ssh_get_authentication_socket: No such file or directory\r\n",
+            "debug1: Will attempt key: C:\\\\Users\\\\me/.ssh/id_rsa \r\n",
+            "debug1: identity file C:\\\\Users\\\\me/.ssh/id_ed25519 type 3\r\n",
+            "debug1: Remote: port forwarding refused\r\n",
+            "debug1: remote forward failure for: listen 127.0.0.1:13041, connect 127.0.0.1:30141\r\n",
+            "Error: remote port forwarding failed for listen port 13041\r\n",
+        );
+        assert_eq!(
+            ReasonCode::from_ssh_text(real_tail),
+            Some(ReasonCode::RemotePortBusy),
+            "端口被占不能被样板行抢走归类"
+        );
+        // 真的密钥问题时仍要认出（ssh 的措辞）
+        assert_eq!(
+            ReasonCode::from_ssh_text(
+                "Warning: Identity file C:\\\\Users\\\\me\\\\.ssh\\\\id_ed25519 not accessible: No such file or directory."
+            ),
+            Some(ReasonCode::KeyUnusable)
+        );
+        // 只有 agent 样板行、没有其它线索时不许认成密钥问题
+        assert_eq!(
+            ReasonCode::from_ssh_text(
+                "debug1: get_agent_identities: ssh_get_authentication_socket: No such file or directory"
+            ),
+            None
+        );
         assert_eq!(
             ReasonCode::from_ssh_exit("everything is fine", 255),
             ReasonCode::ExitUnknown

@@ -1,4 +1,4 @@
-// 列表偏好（搜索 / 筛选 / 排序 / 分组）+ 批量选择状态（D4 §1.8 / §3.1 的等价实现）。
+// 列表偏好（搜索 / 筛选 / 分组）+ 批量选择状态（D4 §1.8 / §3.1 的等价实现）。
 //
 // 位置说明：D4 把它们放在 app/src/store/；本波（E2）允许新建的文件只有列表组件与
 // styles/lists.css，所以放在这里。语义、localStorage 键名、持久化内容都照 D4 §1.8 / §1.10。
@@ -12,14 +12,10 @@ export type ListPage = "tunnels" | "services";
 /** 隧道筛选键：状态之外，再加两个跟访问保护有关的（列表工具条用） */
 export type TunnelFilterKey = TunnelStatus | "unprotected" | "protectionPending";
 
-type TunnelSort = "default" | "name" | "changed" | "port" | "server";
-type ServiceSort = "default" | "name" | "port";
-
 export interface TunnelListPrefs {
   query: string;
   /** 多选 chips，OR 语义；"all" = 全选 */
   status: TunnelFilterKey[] | "all";
-  sort: TunnelSort;
   groupByServer: boolean;
   collapsedServers: string[];
 }
@@ -27,7 +23,6 @@ export interface TunnelListPrefs {
 export interface ServiceListPrefs {
   query: string;
   status: ServiceStatus[] | "all";
-  sort: ServiceSort;
 }
 
 /** 筛选 chips 的顺序与文案（D4 §4.4 按钮 / 筛选 chips） */
@@ -49,20 +44,6 @@ export const SERVICE_FILTERS: { value: ServiceStatus | "all"; label: string }[] 
   { value: "starting", label: "启动中" },
   { value: "not_listening", label: "端口未监听" },
   { value: "failed", label: "启动失败" },
-];
-
-export const TUNNEL_SORTS: { value: TunnelSort; label: string }[] = [
-  { value: "default", label: "默认排序（异常项优先）" },
-  { value: "name", label: "按名称" },
-  { value: "port", label: "按云端端口" },
-  { value: "server", label: "按服务器" },
-  { value: "changed", label: "最近有变化" },
-];
-
-export const SERVICE_SORTS: { value: ServiceSort; label: string }[] = [
-  { value: "default", label: "默认排序（启动失败项优先）" },
-  { value: "name", label: "按名称" },
-  { value: "port", label: "按本机端口" },
 ];
 
 const TUNNEL_STORAGE_KEY = "listPrefs.tunnels";
@@ -87,7 +68,6 @@ const SERVICE_STATUS_VALUES: ServiceStatus[] = [
 const DEFAULT_TUNNEL_PREFS: TunnelListPrefs = {
   query: "",
   status: "all",
-  sort: "default",
   groupByServer: false,
   collapsedServers: [],
 };
@@ -95,7 +75,6 @@ const DEFAULT_TUNNEL_PREFS: TunnelListPrefs = {
 const DEFAULT_SERVICE_PREFS: ServiceListPrefs = {
   query: "",
   status: "all",
-  sort: "default",
 };
 
 function isTunnelStatus(value: unknown): value is TunnelStatus {
@@ -112,14 +91,6 @@ function isTunnelFilterKey(value: unknown): value is TunnelFilterKey {
 
 function isServiceStatus(value: unknown): value is ServiceStatus {
   return typeof value === "string" && (SERVICE_STATUS_VALUES as string[]).includes(value);
-}
-
-function isTunnelSort(value: unknown): value is TunnelSort {
-  return value === "default" || value === "name" || value === "changed" || value === "port" || value === "server";
-}
-
-function isServiceSort(value: unknown): value is ServiceSort {
-  return value === "default" || value === "name" || value === "port";
 }
 
 function readJson(key: string): unknown {
@@ -151,7 +122,6 @@ function loadTunnelPrefs(): TunnelListPrefs {
   return {
     query: typeof raw.query === "string" ? raw.query : "",
     status: Array.isArray(status) && status.length === 0 ? "all" : status,
-    sort: isTunnelSort(raw.sort) ? raw.sort : "default",
     groupByServer: raw.groupByServer === true,
     collapsedServers: Array.isArray(raw.collapsedServers)
       ? raw.collapsedServers.filter((x): x is string => typeof x === "string")
@@ -171,7 +141,6 @@ function loadServicePrefs(): ServiceListPrefs {
   return {
     query: typeof raw.query === "string" ? raw.query : "",
     status: Array.isArray(status) && status.length === 0 ? "all" : status,
-    sort: isServiceSort(raw.sort) ? raw.sort : "default",
   };
 }
 
@@ -211,7 +180,7 @@ export function setServicePrefs(patch: Partial<ServiceListPrefs>): void {
   emit();
 }
 
-/** 空态「清空筛选」：搜索词与状态 chips 一起清掉（排序 / 分组保留） */
+/** 空态「清空筛选」：搜索词与状态 chips 一起清掉（分组保留） */
 export function clearListFilters(page: ListPage): void {
   if (page === "tunnels") setTunnelPrefs({ query: "", status: "all" });
   else setServicePrefs({ query: "", status: "all" });

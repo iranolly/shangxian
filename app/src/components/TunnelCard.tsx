@@ -1,19 +1,26 @@
-// 一张发布隧道卡片（D4 §3.3 TunnelCard）：
-// 状态三件套 + 访问保护状态（点小牌就改）+ 运行时长/重试倒计时 + 网格信息 + 修复带 + 批量勾选。
+// 一张发布隧道卡片（2026-11 重排）：
+// 卡头 = 名字 + 动作；路径图的两条绿箭头自己表达「在发布」；
+// 状态词只在非「发布中」时出现（发布中只留给读屏）；脚注只放重试进度；出问题才多一行原因。
 // 纪律：卡片只收稳定 props（id / 回调），实体字段自己从 store 订阅（React.memo 才有效）。
 
 import { memo } from "react";
 
+import type { TunnelView } from "../api";
 import { TUNNEL_STATUS_META } from "../copy/status";
 import { actions } from "../store/actions";
 import { usePending } from "../store/pendingStore";
 import { useServer, useTunnel } from "../store/useStore";
+import "../styles/route.css";
 import { CardMenu } from "./card/CardMenu";
 import { FixRibbon } from "./card/FixRibbon";
-import { ProtectionStatus } from "./ProtectionStatus";
 import { RetryLine } from "./card/RetryLine";
-import { UptimeLine } from "./card/UptimeLine";
+import { Route } from "./card/Route";
 import { toggleSelect, useIsSelected } from "./list/listPrefs";
+import {
+  ProtectionIssues,
+  ProtectionLock,
+  useProtectionStatus,
+} from "./ProtectionStatus";
 
 interface Props {
   tunnelId: string;
@@ -29,34 +36,31 @@ interface Props {
   onGoToServices?(): void;
 }
 
-function TunnelCardInner({
-  tunnelId,
-  selectable,
-  onEdit,
-  onLogs,
-  onNginx,
-  onClone,
-  onRemove,
-  onOpenProtection,
-  onAudit,
-  onGoToServices,
-}: Props) {
-  const tunnel = useTunnel(tunnelId);
-  const server = useServer(tunnel?.serverId ?? "");
+/** 先拿到实体再渲染：路径图只在隧道存在时才画，hooks 不会越界 */
+function TunnelCardInner(props: Props) {
+  const tunnel = useTunnel(props.tunnelId);
+  if (!tunnel) return null;
+  return <TunnelBody tunnel={tunnel} {...props} />;
+}
+
+function TunnelBody({ tunnel, ...props }: Props & { tunnel: TunnelView }) {
+  const { tunnelId, selectable, onEdit, onLogs, onNginx, onClone, onRemove } = props;
+  const { onOpenProtection, onAudit, onGoToServices } = props;
+  const server = useServer(tunnel.serverId);
   const pending = usePending(`tunnel:${tunnelId}`);
   const selected = useIsSelected("tunnels", tunnelId);
-
-  if (!tunnel) return null;
+  // 访问保护的状态只有一份：门锁进网址节点，问题条留在卡片底部
+  const prot = useProtectionStatus(tunnel, (t) => onNginx(t.id));
   const meta = TUNNEL_STATUS_META[tunnel.status];
-  const serverName = server?.name ?? "（服务器已删除）";
-  const showRuntimeRow =
-    (tunnel.status === "running" && Boolean(tunnel.connectedSince || tunnel.uptimeSecs)) ||
+  const serverName = server?.name ?? "服务器已删除";
+  const showFoot =
+    tunnel.status === "running" ||
     tunnel.status === "disconnected" ||
-    (tunnel.status === "connecting" && tunnel.retryState === "active" && tunnel.retryInSecs != null);
+    tunnel.status === "connecting";
 
   return (
     <article className="card" data-pending={pending ? "true" : undefined}>
-      <div className="card-row1">
+      <div className="card-head">
         {selectable ? (
           <label className="select-box">
             <input
@@ -67,10 +71,20 @@ function TunnelCardInner({
             />
           </label>
         ) : null}
-        <span className={`dot ${tunnel.status}`} aria-hidden="true" />
-        <span className={`status-word ${tunnel.status}`}>{meta.word}</span>
-        <span className="service-name">{tunnel.name}</span>
-        <span className="card-actions">
+        {tunnel.status !== "running" ? (
+          <span className={`dot ${tunnel.status}`} aria-hidden="true" />
+        ) : null}
+        <span
+          className={`status-word ${tunnel.status}${
+            tunnel.status === "running" ? " sr-only" : ""
+          }`}
+        >
+          {meta.word}
+        </span>
+        <span className="name" title={tunnel.name}>
+          {tunnel.name}
+        </span>
+        <span className="head-right">
           {tunnel.enabled ? (
             <button
               className="btn btn-ghost btn-sm"
@@ -104,52 +118,41 @@ function TunnelCardInner({
         </span>
       </div>
 
-      <div className="card-row2">
-        <span>{tunnel.serviceName}</span>
-        <span aria-hidden="true">→</span>
-        <span>{serverName}</span>
-        <span aria-hidden="true">·</span>
-        <span>
-          云端 <span className="mono">{tunnel.remotePort}</span>
-        </span>
-        {tunnel.url ? (
-          <>
-            <span aria-hidden="true">·</span>
-            <span className="mono url">{tunnel.url}</span>
-          </>
-        ) : null}
-      </div>
+      <Route
+        tunnel={tunnel}
+        serverName={serverName}
+        lock={
+          <ProtectionLock
+            tunnel={tunnel}
+            prot={prot}
+            onEdit={onOpenProtection ? (t) => onOpenProtection(t.id) : undefined}
+          />
+        }
+      />
 
-      {showRuntimeRow ? (
-        <div className="card-row3">
-          <UptimeLine tunnelId={tunnelId} />
+      {showFoot ? (
+        <div className="card-foot">
           <RetryLine tunnelId={tunnelId} />
         </div>
       ) : null}
 
-      {!tunnel.serviceOk ? (
-        <div className="card-note">
-          <span
-            className="chip warn"
-            title="本机服务未运行，外部（访客）访问会失败；点击「前往启动」将其启动"
-          >
-            ⚠ 本机服务未运行
+      {/* 本机服务没在跑：只在隧道本身没别的问题时补一句，不跟修复带叠两层字 */}
+      {!tunnel.serviceOk && tunnel.status === "running" ? (
+        <div className="reason-line warn">
+          <span className="text">本机服务没在跑，别人打不开</span>
+          <span className="actions">
+            {onGoToServices ? (
+              <button className="link-btn" onClick={onGoToServices}>
+                去启动
+              </button>
+            ) : null}
           </span>
-          {onGoToServices ? (
-            <button className="link-btn" onClick={onGoToServices}>
-              前往启动
-            </button>
-          ) : null}
         </div>
       ) : null}
 
-      <ProtectionStatus
-        tunnel={tunnel}
-        onOpenNginx={(t) => onNginx(t.id)}
-        onEdit={onOpenProtection ? (t) => onOpenProtection(t.id) : undefined}
-      />
-
       <FixRibbon tunnelId={tunnelId} onLogs={onLogs} onEditPort={onEdit} />
+
+      <ProtectionIssues prot={prot} />
     </article>
   );
 }

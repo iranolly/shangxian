@@ -31,47 +31,47 @@ export interface StatusMeta {
 export const SERVICE_STATUS_META: Record<ServiceStatus, StatusMeta> = {
   stopped: {
     word: "未启动",
-    sentence: "程序未在运行。填写启动程序后，点击「启动」即可。",
+    sentence: "程序没在跑",
   },
   starting: {
     word: "启动中",
-    sentence: "程序已启动，正在检查端口，请稍候。",
+    sentence: "正在检查端口",
   },
   running: {
     word: "运行中",
-    sentence: "程序正在运行，端口正常。",
+    sentence: "程序在跑，端口正常",
   },
   not_listening: {
     word: "端口未监听",
-    sentence: "程序进程仍在，但未监听该端口：请更换端口，或查看程序日志。",
+    sentence: "程序在跑，但端口连不上",
   },
   failed: {
     word: "启动失败",
-    sentence: "程序启动失败，已停止自动重试。请检查启动程序、参数、工作目录，或查看日志。",
+    sentence: "启动失败，已停止重试",
   },
 };
 
 export const TUNNEL_STATUS_META: Record<TunnelStatus, StatusMeta> = {
   running: {
     word: "发布中",
-    sentence: "隧道已连通；云端配置和域名解析正确后，即可对外访问。",
+    sentence: "隧道已连通",
     action: "暂停",
   },
   connecting: {
     word: "连接中",
-    sentence: "正在连接云端服务器；如长时间停留在此状态，通常是网络不通，请查看日志了解原因。",
+    sentence: "正在连接云端",
   },
   disconnected: {
     word: "重连中",
-    sentence: "无法连接云端服务器，可能网络波动，将自动重试。",
+    sentence: "连不上云端，会自动重试",
   },
   error: {
     word: "发布失败",
-    sentence: "请查看日志了解原因。",
+    sentence: "发布失败，看日志",
   },
   paused: {
     word: "已暂停",
-    sentence: "发布已暂停，当前无法访问。",
+    sentence: "已暂停，别人打不开",
     action: "开始发布",
   },
 };
@@ -98,12 +98,3 @@ export const DOCTOR_STATUS_META: Record<DoctorStatus, DoctorStatusMeta> = {
 /** 云端环境识别（D3 §3）：面板 / 网站服务的固定中文说法。 */
 export type ServerPanelKind = "bt" | "xp" | "none" | "unknown";
 export type ServerWebKind = "nginx" | "apache" | "both" | "none" | "unknown";
-
-/** 隧道排序：坏状态排前面（出错 > 掉线 > 连接中 > 正在发布 > 已暂停） */
-export const TUNNEL_ORDER: Record<TunnelStatus, number> = {
-  error: 0,
-  disconnected: 1,
-  connecting: 2,
-  running: 3,
-  paused: 4,
-};

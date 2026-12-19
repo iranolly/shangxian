@@ -185,6 +185,7 @@ pub const TAG_POWER: &str = "电源";
 pub const TAG_CRASH: &str = "崩溃";
 pub const TAG_WINDOW: &str = "窗口";
 pub const TAG_SESSION: &str = "多会话";
+pub const TAG_TASK: &str = "自启";
 
 // ---------- 时间戳 ----------
 

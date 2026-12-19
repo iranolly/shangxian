@@ -404,7 +404,6 @@ export function ServiceModal({
                   unmark("name");
                 }}
               />
-              <p className="field-hint hint">该名称仅本机可见。</p>
             </div>
             <div className="field">
               <label className="field-label">
@@ -423,7 +422,6 @@ export function ServiceModal({
                   unmark("localPort");
                 }}
               />
-              <p className="field-hint hint">即该程序监听的本机端口。</p>
             </div>
           </div>
 
@@ -431,19 +429,11 @@ export function ServiceModal({
             <label className="field-label">
               本机正在监听的端口（点击即可自动填写）
             </label>
-            {!service && (
-              <p
-                className="field-hint hint"
-                title="端口已登记在其他服务名下时会标出「已登记」，点击可直接跳转到该服务的编辑界面，不会重复登记。"
-              >
-                点击自动填写；已登记的会跳转到对应服务。
-              </p>
-            )}
             {ports === null ? (
               <p className="field-hint hint">读取中…</p>
             ) : ports.length === 0 ? (
               <p className="field-hint hint">
-                未读取到端口；请先启动程序后再返回点击。
+                先启动程序，再回来点
               </p>
             ) : (
               <div className="port-picker">
@@ -546,7 +536,7 @@ export function ServiceModal({
             />
             {!launchExe.trim() && (
               <p className="field-hint hint">
-                留空则只能查看状态，启动、看护、开机自启均无法使用。
+                留空 = 只看状态
               </p>
             )}
           </div>
@@ -572,7 +562,7 @@ export function ServiceModal({
               />
               {preview && (
                 <p className="field-hint mono preview-line hint">
-                  实际会执行的命令行：{preview}
+                  {preview}
                 </p>
               )}
             </div>
@@ -593,9 +583,6 @@ export function ServiceModal({
                   unmark("launchWorkdir");
                 }}
               />
-              <p className="field-hint hint">
-                程序启动时使用的工作目录（读取到的是当前工作目录）。
-              </p>
             </div>
           </div>
 
@@ -633,13 +620,12 @@ export function ServiceModal({
                 className="field-hint hint"
                 title="两项都开启后，开机时才会自动启动该服务。"
               >
-                设置中也需开启「开机自动启动」。
               </p>
             </div>
           </div>
           {noLaunch && (
             <p className="hint-danger">
-              未填写启动程序：看护和开机自启无法使用。
+              先填写启动程序
             </p>
           )}
 

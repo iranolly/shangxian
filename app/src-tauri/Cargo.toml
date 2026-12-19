@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.6.4"
+version = "0.6.6"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -27,6 +27,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
+# 计划任务（ITaskService）：建/删/查「开机自动拉起常驻核心」那个任务（taskschd.rs）
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_TaskScheduler",
+  "Win32_System_Variant",
+] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_UI_HiDpi",
@@ -37,9 +44,15 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Recovery",
   "Win32_System_Power",
   "Win32_System_Threading",
+  # GetModuleHandleW：关机钩子的隐藏窗口（shutdown.rs）
+  "Win32_System_LibraryLoader",
   # GetLocalTime：免打扰时段判定（D1 §7.3）
   "Win32_System_SystemInformation",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
+  # ShellExecuteW(runas)：建/删计划任务的一次性提权（elevate.rs）
+  "Win32_UI_Shell",
+  # ShellExecuteExW 在 windows-sys 里挂在 Registry 特性下（元数据就是这么生成的）
+  "Win32_System_Registry",
 ] }

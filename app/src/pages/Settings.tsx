@@ -1,6 +1,8 @@
 // 设置页（D4 §3.8）：外观 / 开机自启 / 掉线提醒 / 刷新频率 / 启动检查更新 /
 // 免打扰时段 / 数据目录 / 体检 / 关于卡片 / 诊断包。
 // 设置项写 config（整份 set_settings，就地「已保存」）；主题仍走 localStorage。
+// 「开机自动启动」的语义见 D6 §3.10：底层是计划任务（不需要登录也生效），
+// 开会弹一次管理员授权；关掉连登录自启一起收回。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -63,6 +65,24 @@ const TRASH_TYPE_WORD: Record<TrashItem["type"], string> = {
   server: "服务器",
 };
 
+/** 免打扰的两头：月亮开头，太阳结束（小图形代替文字） */
+function MoonIcon() {
+  return (
+    <svg className="ico-svg" viewBox="0 0 12 12" aria-hidden="true">
+      <path d="M9.6 7.2A4.3 4.3 0 0 1 4.8 2a4.4 4.4 0 1 0 4.8 5.2Z" />
+    </svg>
+  );
+}
+
+function SunIcon() {
+  return (
+    <svg className="ico-svg" viewBox="0 0 12 12" aria-hidden="true">
+      <circle cx="6" cy="6" r="2.4" />
+      <path d="M6 1.2v1.1M6 9.7v1.1M1.2 6h1.1M9.7 6h1.1M2.6 2.6l.8.8M8.6 8.6l.8.8M9.4 2.6l-.8.8M3.4 8.6l-.8.8" />
+    </svg>
+  );
+}
+
 /** 「最近删除」还剩多久：剩 9 分 30 秒 / 剩 45 秒 / 已过期 */
 function countdownText(expiresAt: number): string {
   const left = Math.max(0, expiresAt - Date.now());
@@ -96,6 +116,8 @@ export function SettingsPage({ intent, onIntentDone }: Props = {}) {
     () => (localStorage.getItem("theme") as Theme) || "system",
   );
   const [autostart, setAutostartState] = useState(false);
+  /** 开关正在等管理员授权（建/删计划任务那一下） */
+  const [autostartBusy, setAutostartBusy] = useState(false);
   const [notify, setNotifyState] = useState(true);
   const [dirInfo, setDirInfo] = useState<DataDirInfo | null>(null);
   const [draft, setDraft] = useState<Settings>(app.settings);
@@ -237,12 +259,16 @@ export function SettingsPage({ intent, onIntentDone }: Props = {}) {
 
   const toggleAutostart = async (next: boolean) => {
     setError("");
+    // 开启/关闭要建或删计划任务 → 系统会弹一次管理员授权，等它回来
+    setAutostartBusy(true);
     try {
       await setAutostart(next);
       setAutostartState(next);
       refreshNow();
     } catch (e) {
       setError(String(e));
+    } finally {
+      setAutostartBusy(false);
     }
   };
 
@@ -292,8 +318,7 @@ export function SettingsPage({ intent, onIntentDone }: Props = {}) {
         { value: draft.refreshIntervalMs, label: `${draft.refreshIntervalMs} 毫秒` },
       ].sort((a, b) => a.value - b.value);
 
-  const dirKind = dirInfo?.kind ?? "";
-  const dirKindWord = DATA_DIR_KIND_WORD[dirKind] ?? (dirKind || "未知来源");
+  const dirKindWord = DATA_DIR_KIND_WORD[dirInfo?.kind ?? ""] ?? (dirInfo?.kind || "未知来源");
   const quietSame = draft.quietHours.start === draft.quietHours.end;
 
   return (
@@ -301,122 +326,128 @@ export function SettingsPage({ intent, onIntentDone }: Props = {}) {
       <header className="page-head">
         <div>
           <h1 className="page-title">设置</h1>
-          <p className="page-sub">刷新频率、免打扰时段、数据目录都在这里。</p>
         </div>
       </header>
       <div className="service-list">
         <article className="card">
-          <fieldset className="settings-fieldset">
-            <legend className="settings-legend">外观</legend>
-            <div className="option-list" style={{ flexDirection: "row", gap: 8 }}>
-              {THEMES.map((t) => (
-                <label
-                  key={t.value}
-                  className={`option ${theme === t.value ? "selected" : ""}`}
-                  style={{ flex: 1, justifyContent: "center" }}
-                >
-                  <input
-                    type="radio"
-                    name="theme"
-                    value={t.value}
-                    checked={theme === t.value}
-                    onChange={() => setTheme(t.value)}
-                  />
-                  {t.label}
-                </label>
-              ))}
+          <div className="set-row">
+            <span className="set-label">外观</span>
+            <div className="set-body">
+              <div className="theme-pick" role="group" aria-label="外观">
+                {THEMES.map((t) => (
+                  <button
+                    key={t.value}
+                    type="button"
+                    className="theme-opt"
+                    aria-pressed={theme === t.value}
+                    onClick={() => setTheme(t.value)}
+                  >
+                    <span
+                      className="swatch"
+                      style={{
+                        background:
+                          t.value === "system"
+                            ? "linear-gradient(90deg, #ffffff 50%, #18191d 50%)"
+                            : t.value === "light"
+                              ? "#ffffff"
+                              : "#18191d",
+                      }}
+                    />
+                    <span className="cap">{t.label}</span>
+                  </button>
+                ))}
+              </div>
             </div>
-          </fieldset>
-        </article>
-
-        <article className="card">
-          <div className="server-card">
-            <div className="server-main">
-              <div className="server-name">开机自动启动</div>
-              <div className="server-meta hint">登录后在托盘后台运行。</div>
-            </div>
-            <button
-              className={autostart ? "btn btn-ghost btn-sm" : "btn btn-primary btn-sm"}
-              onClick={() => void toggleAutostart(!autostart)}
-            >
-              {autostart ? "取消" : "开启"}
-            </button>
           </div>
         </article>
 
         <article className="card">
-          <div className="server-card">
-            <div className="server-main">
-              <div className="server-name">断开提醒</div>
-              <div className="server-meta hint">断开超过 3 分钟或恢复连接时发送通知。</div>
+          <div className="set-row">
+            <span className="set-label">开机就上线</span>
+            <div className="set-body">
+              <span className="tag">不用先登录 Windows</span>
+              {autostartBusy ? <span className="tag">等授权…</span> : null}
+              <label
+                className="sw-toggle"
+                title={
+                  app.configTrusted
+                    ? "开机后不需要登录 Windows 也能把隧道拉起来；需要点一次管理员授权"
+                    : UNTRUSTED_HINT
+                }
+              >
+                <input
+                  type="checkbox"
+                  checked={autostart}
+                  disabled={autostartBusy || !app.configTrusted}
+                  onChange={() => void toggleAutostart(!autostart)}
+                />
+                <span className="sw-track" />
+              </label>
             </div>
-            <span className="row-actions">
-              {notify && (
+          </div>
+        </article>
+
+        <article className="card">
+          <div className="set-row">
+            <span className="set-label">断开提醒</span>
+            <div className="set-body">
+              <span className="tag">断开 3 分钟</span>
+              {notify ? (
                 <button
                   className="link-btn"
                   onClick={() => {
                     void testNotification().catch((e) => setError(String(e)));
                   }}
                 >
-                  测试通知
+                  发一条试试
                 </button>
-              )}
-              <button
-                className={notify ? "btn btn-ghost btn-sm" : "btn btn-primary btn-sm"}
-                onClick={() => void toggleNotify(!notify)}
-              >
-                {notify ? "取消" : "开启"}
-              </button>
-            </span>
+              ) : null}
+              <label className="sw-toggle" title="断开超过 3 分钟或恢复连接时发系统通知">
+                <input
+                  type="checkbox"
+                  checked={notify}
+                  onChange={() => void toggleNotify(!notify)}
+                />
+                <span className="sw-track" />
+              </label>
+            </div>
           </div>
         </article>
 
         <article className="card" id="settings-refresh">
-          <div className="server-card">
-            <div className="server-main">
-              <div className="server-name">
-                刷新频率
-                <InfoTip text="只影响界面的状态查看频率，不影响后台看护。切换到其他窗口会暂停刷新，返回后立即刷新。" />
-              </div>
-              <div className="server-meta hint">界面查看状态的频率，不影响后台看护。</div>
-            </div>
-            <span className="row-actions">
-              {savedNote("refresh")}
-              <select
-                className="select"
-                aria-label="刷新频率"
-                value={draft.refreshIntervalMs}
-                disabled={untrusted || saving === "refresh"}
-                title={untrusted ? UNTRUSTED_HINT : undefined}
-                onChange={(e) =>
-                  void save(
-                    { ...draft, refreshIntervalMs: Number(e.target.value) },
-                    "refresh",
-                  )
-                }
-              >
-                {intervalOptions.map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
-              </select>
+          <div className="set-row">
+            <span className="set-label">
+              刷新频率
+              <InfoTip text="只影响界面的状态查看频率，不影响后台看护。切换到其他窗口会暂停刷新，返回后立即刷新。" />
             </span>
+            <div className="set-body">
+              {savedNote("refresh")}
+              <div className="seg" role="group" aria-label="刷新频率">
+                {intervalOptions.map((o) => (
+                  <button
+                    key={o.value}
+                    type="button"
+                    aria-pressed={draft.refreshIntervalMs === o.value}
+                    disabled={untrusted || saving === "refresh"}
+                    title={untrusted ? UNTRUSTED_HINT : `${o.value} 毫秒`}
+                    onClick={() =>
+                      void save({ ...draft, refreshIntervalMs: o.value }, "refresh")
+                    }
+                  >
+                    {o.value / 1000} 秒
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         </article>
 
         <article className="card">
-          <div className="server-card">
-            <div className="server-main">
-              <div className="server-name">启动时检查更新</div>
-              <div className="server-meta hint">启动 30 秒后检查是否有新版本。</div>
-            </div>
-            <span className="row-actions">
+          <div className="set-row">
+            <span className="set-label">检查新版本</span>
+            <div className="set-body">
               {savedNote("updateCheck")}
-              <label
-                className="switch"
-                title={untrusted ? UNTRUSTED_HINT : undefined}
-              >
+              <label className="sw-toggle" title="启动 30 秒后检查是否有新版本">
                 <input
                   type="checkbox"
                   checked={draft.checkUpdateOnStart}
@@ -425,46 +456,23 @@ export function SettingsPage({ intent, onIntentDone }: Props = {}) {
                     void save({ ...draft, checkUpdateOnStart: e.target.checked }, "updateCheck")
                   }
                 />
-                {draft.checkUpdateOnStart ? "已打开" : "已关闭"}
+                <span className="sw-track" />
               </label>
-            </span>
+            </div>
           </div>
         </article>
 
         <article className="card" id="settings-quiet">
-          <div className="server-card">
-            <div className="server-main">
-              <div className="server-name">免打扰时段</div>
-              <div className="server-meta hint" title="这段时间内通知仍会记录，但不发送系统提醒；返回应用后仍可查看。">
-                这段时间内不发送系统提醒，通知仍会记录。
-              </div>
-              <p className="settings-note hint">
-                {draft.quietHours.enabled ? "到点自动进入免打扰，次日恢复。" : "当前全天都会发送通知。"}
-                {quietSame ? "开始与结束时间相同，等于未设置。" : ""}
-              </p>
-            </div>
-            <span className="row-actions">
+          <div className="set-row">
+            <span className="set-label">免打扰</span>
+            <div className="set-body">
               {savedNote("quiet")}
-              <label className="switch" title={untrusted ? UNTRUSTED_HINT : undefined}>
+              {quietSame && draft.quietHours.enabled ? (
+                <span className="tag">开始和结束一样，等于没设</span>
+              ) : null}
+              <span className="range-chip" title="这段时间内通知仍会记录，但不发系统提醒">
+                <MoonIcon />
                 <input
-                  type="checkbox"
-                  checked={draft.quietHours.enabled}
-                  disabled={untrusted || saving === "quiet"}
-                  onChange={(e) =>
-                    void save(
-                      {
-                        ...draft,
-                        quietHours: { ...draft.quietHours, enabled: e.target.checked },
-                      },
-                      "quiet",
-                    )
-                  }
-                />
-                开启
-              </label>
-              <span className="time-range">
-                <input
-                  className="input input-time"
                   type="time"
                   aria-label="免打扰开始时间"
                   value={draft.quietHours.start}
@@ -479,9 +487,9 @@ export function SettingsPage({ intent, onIntentDone }: Props = {}) {
                     )
                   }
                 />
-                <span>到</span>
+                <span className="arr">→</span>
+                <SunIcon />
                 <input
-                  className="input input-time"
                   type="time"
                   aria-label="免打扰结束时间"
                   value={draft.quietHours.end}
@@ -497,103 +505,97 @@ export function SettingsPage({ intent, onIntentDone }: Props = {}) {
                   }
                 />
               </span>
-            </span>
+              <label className="sw-toggle" title="到点自动进入免打扰，次日恢复">
+                <input
+                  type="checkbox"
+                  checked={draft.quietHours.enabled}
+                  disabled={untrusted || saving === "quiet"}
+                  onChange={(e) =>
+                    void save(
+                      {
+                        ...draft,
+                        quietHours: { ...draft.quietHours, enabled: e.target.checked },
+                      },
+                      "quiet",
+                    )
+                  }
+                />
+                <span className="sw-track" />
+              </label>
+            </div>
           </div>
         </article>
 
         <article className="card">
-          <div className="server-card">
-            <div className="server-main">
-              <div className="server-name">
-                数据目录 <span className="env-meta">（{dirKindWord}）</span>
-              </div>
-              <div className="server-meta mono hint">
+          <div className="set-row">
+            <span className="set-label">数据目录</span>
+            <div className="set-body">
+              <span className="tag">{dirKindWord}</span>
+              <span className="path-chip" title="配置、日志、密钥都在这里；搬家时整个文件夹拷走即可">
                 {dirInfo?.path || app.dataDir || "尚未确定"}
-              </div>
-              <div className="server-meta hint" title="搬家时整个文件夹拷走即可">
-                配置、日志、密钥都在这里。
-              </div>
-              {dirKind === "portable" && (
-                <p className="settings-note hint">便携模式：数据保存在程序目录旁。</p>
-              )}
+              </span>
+              <button
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  void openDataDir().catch(() => toast.error("无法打开数据目录，请手动到数据文件夹中查看。"));
+                }}
+              >
+                打开
+              </button>
             </div>
-            <button
-              className="btn btn-ghost btn-sm"
-              onClick={() => {
-                void openDataDir().catch(() => toast.error("无法打开数据目录，请手动到数据文件夹中查看。"));
-              }}
-            >
-              打开
-            </button>
           </div>
         </article>
 
         <article className="card" id="settings-trash">
-          <div className="server-card">
-            <div className="server-main">
-              <div className="server-name">最近删除</div>
-              <div className="server-meta hint">删除后的 10 分钟内可以在这里恢复。</div>
-              {trashError ? <p className="settings-note hint">{trashError}</p> : null}
+          <div className="set-row">
+            <span className="set-label">最近删除</span>
+            <div className="set-body" style={{ flexDirection: "column", alignItems: "flex-end", gap: 6 }}>
+              {trashError ? <span className="tag">{trashError}</span> : null}
               {trash === null ? (
-                <p className="settings-note hint">读取中…</p>
+                <span className="tag">读取中…</span>
               ) : trash.length === 0 ? (
-                <p className="settings-note hint">没有可撤销的删除</p>
+                <span className="tag">没有可撤销的删除</span>
               ) : (
-                <>
-                  <p className="settings-note hint">点击「恢复」即可找回。</p>
-                  {trash.map((item) => {
-                    const expired = item.expiresAt <= Date.now();
-                    return (
-                      <div
-                        className="row-actions"
-                        key={item.token}
-                        style={{ marginTop: 6 }}
+                trash.map((item) => {
+                  const expired = item.expiresAt <= Date.now();
+                  return (
+                    <span key={item.token} className="row-actions">
+                      <span className="server-name" style={{ fontSize: 13 }}>
+                        {TRASH_TYPE_WORD[item.type]}「{item.name}」
+                      </span>
+                      <span className="tag">{expired ? "已过期" : countdownText(item.expiresAt)}</span>
+                      <button
+                        className="link-btn"
+                        disabled={trashBusy || expired}
+                        onClick={() => void restoreTrash(item)}
                       >
-                        <span className="server-name" style={{ fontSize: 13 }}>
-                          {TRASH_TYPE_WORD[item.type]}「{item.name}」
-                        </span>
-                        <span className="settings-note hint" style={{ margin: 0 }}>
-                          {expired ? "已过期" : countdownText(item.expiresAt)}
-                        </span>
-                        <button
-                          className="link-btn"
-                          disabled={trashBusy || expired}
-                          onClick={() => void restoreTrash(item)}
-                        >
-                          恢复
-                        </button>
-                      </div>
-                    );
-                  })}
-                </>
+                        恢复
+                      </button>
+                    </span>
+                  );
+                })
               )}
+              {trash && trash.length > 1 ? (
+                <button
+                  className="link-btn"
+                  disabled={trashBusy}
+                  onClick={() => void restoreAllTrash()}
+                >
+                  全部恢复
+                </button>
+              ) : null}
             </div>
-            {trash && trash.length > 1 ? (
-              <button
-                className="btn btn-ghost btn-sm"
-                disabled={trashBusy}
-                onClick={() => void restoreAllTrash()}
-              >
-                全部恢复
-              </button>
-            ) : null}
           </div>
         </article>
 
         <article className="card">
-          <div className="server-card">
-            <div className="server-main">
-              <div className="server-name">体检</div>
-              <div
-                className="server-meta hint"
-                title="检查应用、网络、服务器、隧道、证书，发现问题会给出处理建议。"
-              >
-                一键检查，发现问题会给出处理建议。
-              </div>
+          <div className="set-row">
+            <span className="set-label">体检</span>
+            <div className="set-body">
+              <button className="btn btn-ghost btn-sm" onClick={() => setDoctorOpen(true)}>
+                开始体检
+              </button>
             </div>
-            <button className="btn btn-ghost btn-sm" onClick={() => setDoctorOpen(true)}>
-              开始体检
-            </button>
           </div>
         </article>
 

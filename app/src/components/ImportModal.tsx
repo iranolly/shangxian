@@ -245,7 +245,7 @@ export function ImportModal({ onClose, onDone }: Props) {
             <p className="field-hint hint">扫描旧的启动脚本中…</p>
           ) : items.length === 0 ? (
             <p className="field-hint hint">
-              未找到旧脚本，可直接添加本机服务。
+              没找到旧脚本
             </p>
           ) : (
             <>
@@ -277,7 +277,7 @@ export function ImportModal({ onClose, onDone }: Props) {
                 className="field-hint hint"
                 title="停止旧的启动脚本，再到「发布隧道」页点击「开始发布」完成接管。"
               >
-                导入后隧道为暂停状态，确认后请到「发布隧道」页启动。
+                导入后是暂停状态
               </p>
               {scriptError && <div className="error-line">{scriptError}</div>}
             </>

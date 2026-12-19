@@ -2,7 +2,6 @@
 // 纯计算都在这里；页面只订阅结果（结构共享保证不必要不重渲染）。
 
 import type { ServiceView, TunnelView } from "../../api";
-import { TUNNEL_ORDER } from "../../copy/status";
 import type { AppState } from "../../store/snapshotStore";
 import {
   getServicePrefs,
@@ -67,64 +66,6 @@ function compareName(a: string, b: string, idA: string, idB: string): number {
   return idA < idB ? -1 : idA > idB ? 1 : 0;
 }
 
-function tunnelChangedAt(tunnel: TunnelView): number {
-  return Math.max(
-    tunnel.lastFailure?.ts ?? 0,
-    tunnel.protectionCheck?.ts ?? 0,
-    tunnel.connectedSince ?? 0,
-  );
-}
-
-function sortTunnels(state: AppState, list: TunnelView[], prefs: TunnelListPrefs): TunnelView[] {
-  const out = [...list];
-  const byServer = (t: TunnelView) => tunnelServerName(state, t) || "\uffff";
-  out.sort((a, b) => {
-    switch (prefs.sort) {
-      case "name":
-        return compareName(a.name, b.name, a.id, b.id);
-      case "port": {
-        const d = a.remotePort - b.remotePort;
-        return d !== 0 ? d : a.id < b.id ? -1 : 1;
-      }
-      case "server": {
-        const d = compareName(byServer(a), byServer(b), a.id, b.id);
-        return d !== 0 ? d : a.remotePort - b.remotePort;
-      }
-      case "changed": {
-        const d = tunnelChangedAt(b) - tunnelChangedAt(a);
-        return d !== 0 ? d : a.id < b.id ? -1 : 1;
-      }
-      default: {
-        const d = TUNNEL_ORDER[a.status] - TUNNEL_ORDER[b.status];
-        return d !== 0 ? d : a.id < b.id ? -1 : 1;
-      }
-    }
-  });
-  return out;
-}
-
-function sortServices(list: ServiceView[], prefs: ServiceListPrefs): ServiceView[] {
-  const out = [...list];
-  out.sort((a, b) => {
-    switch (prefs.sort) {
-      case "name":
-        return compareName(a.name, b.name, a.id, b.id);
-      case "port": {
-        const d = a.localPort - b.localPort;
-        return d !== 0 ? d : a.id < b.id ? -1 : 1;
-      }
-      default: {
-        // 起不来（failed）的排前面；其余保持列表原顺序。
-        // 不按运行状态排：端口探测每 2 秒一次、状态一直在变，排序跟着变会让卡片跳来跳去。
-        const af = a.status === "failed" ? 0 : 1;
-        const bf = b.status === "failed" ? 0 : 1;
-        return af - bf;
-      }
-    }
-  });
-  return out;
-}
-
 /** 一个筛选键对一条隧道算不算命中：状态直接比；另两个看访问保护。 */
 function tunnelFilterKeyMatches(tunnel: TunnelView, key: TunnelFilterKey): boolean {
   if (key === "unprotected") {
@@ -145,21 +86,20 @@ function serviceStatusMatches(service: ServiceView, prefs: ServiceListPrefs): bo
   return prefs.status.includes(service.status);
 }
 
-/** 当前筛选 + 排序后的隧道清单（页面内部用） */
+/** 当前筛选后的隧道清单（页面内部用）：保持登记顺序，不排序 */
 function pickTunnels(state: AppState): TunnelView[] {
   const prefs = getTunnelPrefs();
-  const filtered = state.tunnels.filter(
+  return state.tunnels.filter(
     (t) => tunnelStatusMatches(t, prefs) && matchesTunnel(state, t, prefs.query),
   );
-  return sortTunnels(state, filtered, prefs);
 }
 
+/** 当前筛选后的服务清单：保持登记顺序，不排序 */
 function pickServices(state: AppState): ServiceView[] {
   const prefs = getServicePrefs();
-  const filtered = state.services.filter(
+  return state.services.filter(
     (s) => serviceStatusMatches(s, prefs) && matchesService(s, prefs.query),
   );
-  return sortServices(filtered, prefs);
 }
 
 // ---------- useStore 选择器 ----------

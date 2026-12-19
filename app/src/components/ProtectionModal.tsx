@@ -145,14 +145,13 @@ export function ProtectionModal({ tunnel, onClose, onSaved }: Props) {
             className="modal-sub"
             title="此密码是访客打开网页时输入的，不是「云端服务器」页中连接服务器的登录密码。"
           >
-            {tunnel.url ?? "尚未填写公网网址"}；这是网页访问密码。
+            {tunnel.url ?? "尚未填写公网网址"}
           </p>
         </div>
         <div className="modal-body">
           {error && <div className="error-line">{error}</div>}
 
           <div className="field">
-            <label className="field-label">访问保护</label>
             <div className="option-list">
               <label
                 className={`option ${wantPassword ? "selected" : ""}`}
@@ -163,11 +162,9 @@ export function ProtectionModal({ tunnel, onClose, onSaved }: Props) {
                   onChange={(e) => setWantPassword(e.target.checked)}
                 />
                 <div className="option-text">
-                  密码保护（推荐）
+                  密码保护
                   <span className="option-hint hint">
-                    {tunnel.hasPassword
-                      ? "已设置密码；不填写新密码则保持不变"
-                      : "尚未设置密码，需填写新密码"}
+                    {tunnel.hasPassword ? "已设置" : "还没设"}
                   </span>
                 </div>
               </label>
@@ -177,24 +174,13 @@ export function ProtectionModal({ tunnel, onClose, onSaved }: Props) {
                   checked={wantIp}
                   onChange={(e) => setWantIp(e.target.checked)}
                 />
-                <div className="option-text">
-                  只允许指定 IP 访问
-                  <span className="option-hint hint">
-                    适合固定上网地点的场景
-                  </span>
-                </div>
+                <div className="option-text">只允许指定 IP 访问</div>
               </label>
             </div>
-            <p className="field-hint hint">两项可同时开启，均满足后方可访问。</p>
             {!wantPassword && !wantIp && (
               <div className="danger-line">
                 ⚠ 两项保护均未开启：任何人知道网址即可访问，请勿放置私人内容
               </div>
-            )}
-            {(wantPassword || wantIp) && (
-              <p className="field-hint hint" title="仅用于证书续期，其他地址仍需密码 / 白名单。">
-                保存后，证书续期所需路径会自动放行。
-              </p>
             )}
           </div>
 
@@ -218,14 +204,8 @@ export function ProtectionModal({ tunnel, onClose, onSaved }: Props) {
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={tunnel.hasPassword ? "留空则不修改密码" : "必填"}
+                  placeholder={tunnel.hasPassword ? "不改就留空" : "必填"}
                 />
-                <p
-                  className="field-hint hint"
-                  title="保存时在本机计算，仅将加密结果写入服务器上的密码文件；连接服务器使用的登录密码在「云端服务器」页。"
-                >
-                  密码只在本机加密，不存明文。
-                </p>
               </div>
             </>
           )}
@@ -271,11 +251,6 @@ export function ProtectionModal({ tunnel, onClose, onSaved }: Props) {
                   服务器看到的访问 IP 是 {myIp}。
                 </p>
               )}
-              {ips.trim() ? (
-                <p className="field-hint hint" title="IP 变化后白名单会将本机拦截，请返回此处添加新 IP。">
-                  宽带 IP 会变化，变化后需返回添加新 IP。
-                </p>
-              ) : null}
             </div>
           )}
 
@@ -283,7 +258,6 @@ export function ProtectionModal({ tunnel, onClose, onSaved }: Props) {
             className="field-hint hint"
             title="将新增配置行粘贴到服务器面板并重载 nginx 后，保护才会生效。如需修改名称、网址、云端端口，请到「发布隧道」页。"
           >
-            保存后将打开「云端配置」。
           </p>
         </div>
         <div className="modal-foot">
