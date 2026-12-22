@@ -74,14 +74,20 @@ export function NewTunnelWizard({
   const storeTunnels = useStore((s) => s.tunnels);
   const storeServers = useStore((s) => s.servers);
   const configTrusted = useStore((s) => s.app.configTrusted);
-  const services = servicesProp ?? storeServices;
+  const allServices = servicesProp ?? storeServices;
+  // 无端口常驻进程不参与隧道发布，不是候选
+  const services = useMemo(
+    () => allServices.filter((s) => !s.processOnly),
+    [allServices],
+  );
   const tunnels = tunnelsProp ?? storeTunnels;
   const servers = serversProp ?? storeServers;
 
   const [step, setStep] = useState(1);
-  const [serviceId, setServiceId] = useState(
-    presetServiceId ?? services[0]?.id ?? "",
-  );
+  const [serviceId, setServiceId] = useState(() => {
+    const preset = services.find((s) => s.id === presetServiceId);
+    return preset?.id ?? services[0]?.id ?? "";
+  });
   const [serverId, setServerId] = useState(
     presetServerId ?? servers[0]?.id ?? "",
   );
@@ -377,7 +383,9 @@ export function NewTunnelWizard({
             services.length === 0 ? (
               <>
                 <p className="field-hint hint">
-                  尚未登记本机服务。先添加一台，返回后即可发布。
+                  {allServices.length === 0
+                    ? "尚未登记本机服务。先添加一台，返回后即可发布。"
+                    : "没有可用于发布隧道的本机服务（无端口常驻进程不参与发布）。"}
                 </p>
                 <button
                   className="btn btn-primary"

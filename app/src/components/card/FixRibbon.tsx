@@ -1,7 +1,7 @@
 // 卡片底部的修复带（D4 §3.3 FixRibbon）：
 // 命令失败（noticeStore 就地错误）优先，其次是坏状态原因；最多两个动作，第一个必须是动词。
 
-import { SERVICE_STATUS_META, TUNNEL_STATUS_META } from "../../copy/status";
+import { serviceStatusMeta, TUNNEL_STATUS_META } from "../../copy/status";
 import { actions } from "../../store/actions";
 import { clearNotice, useNotice } from "../../store/noticeStore";
 import { usePending } from "../../store/pendingStore";
@@ -95,11 +95,15 @@ export function FixRibbon({ tunnelId, serviceId, onLogs, onEditPort }: Props) {
   }
 
   if (serviceId && service) {
+    const processOnly = service.processOnly === true;
     const serviceBad = service.status === "not_listening" || service.status === "failed";
     if (!serviceBad) return null;
-    const meta = SERVICE_STATUS_META[service.status];
+    const meta = serviceStatusMeta(service.status, processOnly);
     const reason = service.reason || service.lastFailure?.reason || meta.sentence;
-    const short = SERVICE_SHORT[service.status] ?? meta.word;
+    const short =
+      processOnly && service.status === "not_listening"
+        ? "程序没在跑"
+        : SERVICE_SHORT[service.status] ?? meta.word;
     return (
       <div className={`fix-ribbon ${service.status}`} role="status">
         <span
@@ -109,7 +113,9 @@ export function FixRibbon({ tunnelId, serviceId, onLogs, onEditPort }: Props) {
           ⚠ {short}
         </span>
         <span className="fix-actions">
-          {service.status === "failed" && service.launchExe ? (
+          {(service.status === "failed" ||
+            (processOnly && service.status === "not_listening")) &&
+          service.launchExe ? (
             <button
               className="btn btn-primary btn-sm"
               disabled={pending}
@@ -124,7 +130,7 @@ export function FixRibbon({ tunnelId, serviceId, onLogs, onEditPort }: Props) {
               查看日志
             </button>
           ) : null}
-          {service.status === "not_listening" && onEditPort ? (
+          {service.status === "not_listening" && !processOnly && onEditPort ? (
             <button className="link-btn" onClick={() => onEditPort(serviceId)}>
               修改端口
             </button>

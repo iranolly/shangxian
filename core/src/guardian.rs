@@ -82,6 +82,9 @@ pub struct ServiceView {
     pub id: String,
     pub name: String,
     pub local_port: u16,
+    /// 无端口常驻进程（持久化 probeKind=process + localPort=0）；旧后端缺省 false
+    #[serde(default)]
+    pub process_only: bool,
     /// stopped | starting | running | not_listening | failed
     pub status: String,
     /// up（端口在听）| down（探测过，不通/已停/失败）| unknown（还没探过）
@@ -173,6 +176,9 @@ pub struct ServiceInput {
     pub id: Option<String>,
     pub name: String,
     pub local_port: u16,
+    /// 无端口常驻进程：true 时要求 localPort=0 且 launchExe 非空；旧客户端缺省 false
+    #[serde(default)]
+    pub process_only: bool,
     pub launch_exe: Option<String>,
     pub launch_args: Option<String>,
     pub launch_workdir: Option<String>,
@@ -573,15 +579,19 @@ impl Guardian {
         for id in ids {
             let (healthy, ever, failure, user_stopped, name) = {
                 let runner = &self.local[&id];
+                let service = self.config.service(&id);
+                let process_only = service.map(|svc| svc.is_process_only()).unwrap_or(false);
                 (
-                    runner.probe().alive(),
-                    runner.probe().ever_checked(),
+                    // 统一走 runner.listening()（无端口进程由 runner 按 pid 判定，不读端口 0 探测）
+                    runner.listening(),
+                    if process_only {
+                        true // 常驻进程没有端口探测槽，健康状态只看 runner.listening()
+                    } else {
+                        runner.probe().ever_checked()
+                    },
                     runner.last_failure().cloned(),
                     runner.is_user_stopped(),
-                    self.config
-                        .service(&id)
-                        .map(|svc| svc.name.clone())
-                        .unwrap_or_default(),
+                    service.map(|svc| svc.name.clone()).unwrap_or_default(),
                 )
             };
 
@@ -789,6 +799,8 @@ impl Guardian {
             if svc.launch.is_none() {
                 continue; // 只监控的服务平时 poll 自己会探测端口
             }
+            // 进程模式的认领由 runner 内部按持久化身份核对完成（不探端口），
+            // 这里必须统一调用，不能绕开 runner 的 claim_if_listening。
             if let Some(runner) = self.local.get_mut(&svc.id) {
                 if runner.claim_if_listening() {
                     claimed.insert(svc.id.clone());
@@ -809,21 +821,30 @@ impl Guardian {
             .iter()
             .filter(|tun| tun.enabled)
             .filter_map(|tun| {
-                if self.config.service(&tun.service_id).is_none() {
-                    Some((
+                match self.config.service(&tun.service_id) {
+                    None => Some((
                         tun.id.clone(),
                         ReasonCode::ServiceMissing,
                         ReasonCode::ServiceMissing.text().to_string(),
-                    ))
-                } else if !self.config.servers.iter().any(|s| s.id == tun.server_id) {
-                    Some((
+                    )),
+                    Some(svc) if svc.is_process_only() || svc.local_port == 0 => Some((
                         tun.id.clone(),
-                        ReasonCode::ServerMissing,
-                        ReasonCode::ServerMissing.text().to_string(),
-                    ))
-                } else {
-                    None
+                        ReasonCode::ServiceMissing,
+                        "这条隧道指向的是无端口常驻进程，不能用于发布隧道；请改指向带本机端口的服务，或删除这条隧道".to_string(),
+                    )),
+                    Some(_) => None,
                 }
+                .or_else(|| {
+                    if !self.config.servers.iter().any(|s| s.id == tun.server_id) {
+                        Some((
+                            tun.id.clone(),
+                            ReasonCode::ServerMissing,
+                            ReasonCode::ServerMissing.text().to_string(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
             })
             .collect();
         for (id, code, reason) in missing {
@@ -837,7 +858,14 @@ impl Guardian {
             .config
             .tunnels
             .iter()
-            .filter(|t| t.enabled && self.config.service(&t.service_id).is_some())
+            .filter(|t| {
+                t.enabled
+                    && self
+                        .config
+                        .service(&t.service_id)
+                        .map(|s| !s.is_process_only() && s.local_port != 0)
+                        .unwrap_or(false)
+            })
             .filter(|t| self.config.servers.iter().any(|s| s.id == t.server_id))
             .map(|t| t.id.clone())
             .collect();
@@ -908,8 +936,8 @@ impl Guardian {
             .cloned()
             .collect();
         for id in removed {
-            if let Some(mut runner) = self.local.remove(&id) {
-                runner.stop_now();
+            if let Some(runner) = self.local.remove(&id) {
+                stop_and_discard_runner(runner);
             }
         }
 
@@ -922,6 +950,29 @@ impl Guardian {
                 launch: svc.launch.clone(),
                 watch: svc.watch,
             };
+            let mode_changed = self
+                .local
+                .get(&svc.id)
+                .map(|runner| {
+                    let old = runner.spec();
+                    let old_process = old.local_port == 0 && old.launch.is_some();
+                    let new_process = spec.local_port == 0 && spec.launch.is_some();
+                    old_process != new_process
+                })
+                .unwrap_or(false);
+            if mode_changed {
+                // 兜底（导入/替换等绕过 save_service 的路径）：切换模式时先走 runner.stop_now()
+                // 按身份安全停旧进程（绝不直接 Drop 留孤儿），再重建 runner 让进程模式拿到
+                // 独立的状态文件路径并恢复身份认领。
+                if let Some(old) = self.local.remove(&svc.id) {
+                    stop_and_discard_runner(old);
+                }
+                let mut runner =
+                    LocalRunner::new(spec, &self.log_dir, Arc::clone(&self.reporter));
+                runner.set_id(svc.id.clone());
+                self.local.insert(svc.id.clone(), runner);
+                continue;
+            }
             match self.local.get_mut(&svc.id) {
                 Some(runner) => {
                     let same = {
@@ -948,6 +999,10 @@ impl Guardian {
     }
 
     fn build_tunnel(&self, tun: &Tunnel, service: &LocalService) -> Result<TunnelProc, String> {
+        // 无端口常驻进程不能用于隧道发布（防御手工改过的配置）
+        if service.is_process_only() || service.local_port == 0 {
+            return Err("无端口常驻进程不能用于发布隧道，请改指向带本机端口的服务".to_string());
+        }
         let server = self
             .config
             .servers
@@ -1001,7 +1056,9 @@ impl Guardian {
         };
         if runner.listening() {
             "up"
-        } else if runner.status_word() == "starting" && !runner.probe().ever_checked() {
+        } else if runner.status_word() == "starting"
+            && (runner.spec().local_port == 0 || !runner.probe().ever_checked())
+        {
             "unknown"
         } else {
             "down"
@@ -1067,6 +1124,7 @@ impl Guardian {
                     id: svc.id.clone(),
                     name: svc.name.clone(),
                     local_port: svc.local_port,
+                    process_only: svc.is_process_only(),
                     status: Self::service_status_word(runner).to_string(),
                     health: Self::service_health_word(runner).to_string(),
                     watch: svc.watch,
@@ -1165,7 +1223,12 @@ impl Guardian {
     fn status_of(&self, tun: &Tunnel) -> &'static str {
         if !tun.enabled {
             "paused"
-        } else if self.config.service(&tun.service_id).is_none() {
+        } else if self
+            .config
+            .service(&tun.service_id)
+            .map(|svc| svc.is_process_only() || svc.local_port == 0)
+            .unwrap_or(true)
+        {
             "error"
         } else if let Some(tunnel) = self.tunnels.get(&tun.id) {
             match tunnel.phase() {
@@ -1217,7 +1280,7 @@ impl Guardian {
             // 只监控（没配启动方式）的和用户自己停的不参与通知，但条目保留在列表里
             let (healthy, should_notify) = match runner {
                 Some(runner) => (
-                    runner.probe().alive(),
+                    runner.listening(),
                     svc.launch.is_some() && !runner.is_user_stopped(),
                 ),
                 None => (false, false),
@@ -1302,14 +1365,26 @@ impl Guardian {
         if name.is_empty() {
             return Err("请填写服务名".into());
         }
-        if input.local_port == 0 {
+
+        // 无端口常驻进程：只允许 localPort=0 + 非空启动程序，可同时存在多台。
+        if input.process_only {
+            if input.local_port != 0 {
+                return Err(
+                    "无端口常驻进程的本机端口必须为 0（不填写端口）；如需填写端口，请改回端口模式"
+                        .into(),
+                );
+            }
+        } else if input.local_port == 0 {
             return Err("请填写本机端口".into());
         }
-        if self
-            .config
-            .services
-            .iter()
-            .any(|s| s.local_port == input.local_port && Some(s.id.as_str()) != input.id.as_deref())
+
+        // 端口唯一性只针对端口服务；进程服务固定 0，不做冲突判断
+        if !input.process_only
+            && self.config.services.iter().any(|s| {
+                s.probe_kind != config::PROBE_KIND_PROCESS
+                    && s.local_port == input.local_port
+                    && Some(s.id.as_str()) != input.id.as_deref()
+            })
         {
             return Err(format!(
                 "本机端口 {} 已被另一台服务占用",
@@ -1318,6 +1393,9 @@ impl Guardian {
         }
 
         let launch = build_launch(&input);
+        if input.process_only && launch.is_none() {
+            return Err("无端口常驻进程必须填写启动程序（launch.exe）".into());
+        }
         // 没有启动程序就没有「看护」和「开机自启」可言（前端也会同步禁用这两个开关）
         if launch.is_none() && (input.watch || input.autostart) {
             return Err(
@@ -1325,6 +1403,51 @@ impl Guardian {
                     .into(),
             );
         }
+
+        // 运行中的服务不能直接切换类型（端口服务 ↔ 无端口常驻进程）：
+        // 否则旧进程既可能被遗留成孤儿，也可能被新模式的看护再拉起一个，导致重复。
+        if let Some(id) = input.id.as_deref() {
+            if let Some(existing) = self.config.service(id) {
+                let old_process = existing.is_process_only() || existing.local_port == 0;
+                if old_process != input.process_only {
+                    if let Some(runner) = self.local.get(id) {
+                        if runner_is_active(runner) {
+                            return Err(
+                                "这台本机服务正在运行，不能切换服务类型（端口服务 ↔ 无端口常驻进程）；请先停止服务再修改"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 已被隧道引用的服务不能改成无端口常驻进程（进程服务不能用于隧道发布）
+        if input.process_only {
+            if let Some(id) = input.id.as_deref() {
+                let used = self.config.tunnels_of_service(id);
+                if !used.is_empty() {
+                    let names: Vec<String> =
+                        used.iter().map(|t| format!("「{}」", t.name)).collect();
+                    return Err(format!(
+                        "仍有 {} 条隧道在使用这台本机服务（{}），不能改成无端口常驻进程；请先删除这些隧道",
+                        used.len(),
+                        names.join("、")
+                    ));
+                }
+            }
+        }
+
+        let next_probe_kind = if input.process_only {
+            config::PROBE_KIND_PROCESS.to_string()
+        } else {
+            config::DEFAULT_PROBE_KIND.to_string()
+        };
+        let next_port = if input.process_only {
+            0
+        } else {
+            input.local_port
+        };
 
         let mut next = self.config.clone();
         let id = match input.id.clone() {
@@ -1335,7 +1458,14 @@ impl Guardian {
                     .find(|s| s.id == id)
                     .ok_or_else(|| format!("找不到服务：{id}"))?;
                 svc.name = name;
-                svc.local_port = input.local_port;
+                svc.local_port = next_port;
+                // 进程模式写入 process；从进程改回端口模式时清回默认 tcp。
+                // 普通端口服务原本的 http 探测方式保持不动。
+                if input.process_only {
+                    svc.probe_kind = config::PROBE_KIND_PROCESS.to_string();
+                } else if svc.probe_kind == config::PROBE_KIND_PROCESS {
+                    svc.probe_kind = config::DEFAULT_PROBE_KIND.to_string();
+                }
                 svc.launch = launch;
                 svc.watch = input.watch;
                 svc.autostart = input.autostart;
@@ -1347,8 +1477,8 @@ impl Guardian {
                 next.services.push(LocalService {
                     id: id.clone(),
                     name,
-                    local_port: input.local_port,
-                    probe_kind: config::DEFAULT_PROBE_KIND.to_string(),
+                    local_port: next_port,
+                    probe_kind: next_probe_kind,
                     launch,
                     watch: input.watch,
                     autostart: input.autostart,
@@ -1366,6 +1496,31 @@ impl Guardian {
     /// 删除一台本机服务：还有隧道在用它就拦住（不自动连带删）。
     /// 成功时返回可撤销令牌（先写配置，再写墓碑；墓碑写不进去就不可撤销）。
     pub fn remove_service(&mut self, id: &str) -> Result<DeleteResult, String> {
+        // 无端口常驻进程：只有确认已停止（status=stopped 且无 PID/不在运行）才允许删除；
+        // 运行中/待重试/failed/身份不明时先写盘再停会丢管理入口，直接拒绝并提示先停服务。
+        let portless = self
+            .config
+            .service(id)
+            .map(|svc| svc.is_process_only() || svc.local_port == 0)
+            .unwrap_or(false);
+        if portless {
+            if !self.local.contains_key(id) {
+                self.sync_local();
+            }
+            if let Some(runner) = self.local.get(id) {
+                if runner.pid().is_some()
+                    || runner.listening()
+                    || runner.status_word() != "stopped"
+                {
+                    let why = runner
+                        .reason()
+                        .unwrap_or("服务可能仍在运行、等待重试或身份无法确认");
+                    return Err(format!(
+                        "这台无端口常驻进程当前未确认停止（{why}），为免丢失入口或误停不能直接删除；请先在服务页停止并确认已停止后再删除"
+                    ));
+                }
+            }
+        }
         let used = self.config.tunnels_of_service(id);
         if !used.is_empty() {
             let names: Vec<String> = used.iter().map(|t| format!("「{}」", t.name)).collect();
@@ -1417,10 +1572,19 @@ impl Guardian {
         if svc.launch.is_none() {
             return Err("这台服务未配置启动方式（只能查看状态，无法启动）".into());
         }
+        let portless = svc.is_process_only() || svc.local_port == 0;
         self.sync_local();
         if let Some(runner) = self.local.get_mut(id) {
             runner.start_now();
             runner.poll();
+        }
+        if portless {
+            if let Some(runner) = self.local.get(id) {
+                if runner.status_word() == "failed" {
+                    let why = runner.reason().unwrap_or("无法确认进程身份或启动失败");
+                    return Err(format!("启动无端口常驻进程失败：{why}"));
+                }
+            }
         }
         Ok(())
     }
@@ -1450,14 +1614,60 @@ impl Guardian {
         kill_foreign: bool,
         expected_pid: Option<u32>,
     ) -> Result<StopOutcome, String> {
-        let (port, launch_exe) = {
+        let (port, launch_exe, process_only) = {
             let svc = self
                 .config
                 .service(id)
                 .ok_or_else(|| format!("找不到服务：{id}"))?;
-            (svc.local_port, svc.launch.as_ref().map(|l| l.exe.clone()))
+            (
+                svc.local_port,
+                svc.launch.as_ref().map(|l| l.exe.clone()),
+                svc.is_process_only(),
+            )
         };
         self.sync_local();
+
+        // 无端口常驻进程：只停 runner 自己拉起的进程树（stop_now 会置 user_stopped，
+        // 看护不会重复拉起）；没有任何端口可轮询，绝不走端口 0 探测/杀别的进程。
+        if process_only || port == 0 {
+            let own_pid = self.local.get(id).and_then(|r| r.pid());
+            // 无端口进程没有端口级外部监听者；调用方若指定了 expectedPid，必须核对一致，
+            // 绝不能忽略后去停一个可能已被替换/根本不是同一身份的进程。
+            if let Some(expected) = expected_pid {
+                match own_pid {
+                    Some(pid) if pid == expected => {}
+                    Some(pid) => {
+                        return Err(format!(
+                            "这台无端口常驻进程当前运行的是 PID {pid}，不是指定的 PID {expected}；未结束任何进程，请刷新后重试"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "这台无端口常驻进程当前没有正在运行的进程（指定的 PID {expected} 已退出或被替换）；未结束任何进程"
+                        ));
+                    }
+                }
+            }
+            let _ = kill_foreign;
+            if let Some(runner) = self.local.get_mut(id) {
+                runner.stop_now();
+            }
+            if let Some(runner) = self.local.get(id) {
+                if runner.status_word() == "failed" {
+                    let why = runner
+                        .reason()
+                        .unwrap_or("无法确认进程身份，未结束该进程")
+                        .to_string();
+                    return Err(format!("未能停止无端口常驻进程：{why}"));
+                }
+                if let Some(pid) = runner.pid() {
+                    return Err(format!(
+                        "未能停止无端口常驻进程（PID {pid}）：进程仍在运行"
+                    ));
+                }
+            }
+            return Ok(StopOutcome::Stopped { pid: own_pid });
+        }
 
         // 1) 先记下自家子进程整棵树（必须在 stop_now 之前记：stop_now 会把 child 清掉），
         //    再停：stop_now 设置 user_stopped 并借 Job 结束整棵树。
@@ -1623,6 +1833,27 @@ impl Guardian {
             let port = svc.local_port;
             let configured = svc.launch.as_ref().map(|l| l.exe.clone());
 
+            // 无端口常驻进程：只停自家 runner 进程树；没有端口可等，也绝不扫端口 0/杀外部进程。
+            if svc.is_process_only() || port == 0 {
+                let own_pid = self.local.get(&id).and_then(|r| r.pid());
+                if let Some(runner) = self.local.get_mut(&id) {
+                    runner.stop_now();
+                }
+                let still_active = self
+                    .local
+                    .get(&id)
+                    .map(|runner| {
+                        runner.pid().is_some() || runner.status_word() == "failed"
+                    })
+                    .unwrap_or(false);
+                if still_active {
+                    failed += 1;
+                } else if own_pid.is_some() {
+                    stopped += 1;
+                }
+                continue;
+            }
+
             // 先记自家子进程整棵树（必须在 stop_now 清 child 之前记）
             let own_pid = self.local.get(&id).and_then(|r| r.pid());
             let own_tree = own_pid.map(process_tree).unwrap_or_default();
@@ -1766,6 +1997,12 @@ impl Guardian {
             .config
             .service(&input.service_id)
             .ok_or("请先选择一台本机服务")?;
+        if service.is_process_only() || service.local_port == 0 {
+            return Err(
+                "这台本机服务是无端口常驻进程，不能用于发布隧道；请选择带本机端口的服务"
+                    .into(),
+            );
+        }
         let local_port = service.local_port;
         if !self.config.servers.iter().any(|s| s.id == input.server_id) {
             return Err("请先选择云端服务器".into());
@@ -2457,16 +2694,37 @@ impl Guardian {
 
     /// 重启一台本机服务并轮转日志（日志超过上限时的手动入口）。
     pub fn restart_service_rotate_logs(&mut self, id: &str) -> Result<(), String> {
-        let svc = self
-            .config
-            .service(id)
-            .ok_or_else(|| format!("找不到服务：{id}"))?;
-        if svc.launch.is_none() {
-            return Err("这台服务未配置启动方式，无法重启（只能查看状态）".to_string());
-        }
+        let portless = {
+            let svc = self
+                .config
+                .service(id)
+                .ok_or_else(|| format!("找不到服务：{id}"))?;
+            if svc.launch.is_none() {
+                return Err("这台服务未配置启动方式，无法重启（只能查看状态）".to_string());
+            }
+            svc.is_process_only() || svc.local_port == 0
+        };
         self.sync_local();
         if let Some(runner) = self.local.get_mut(id) {
             runner.restart_and_rotate();
+        }
+        if portless {
+            if let Some(runner) = self.local.get(id) {
+                if runner.status_word() == "failed" {
+                    let why = runner
+                        .reason()
+                        .unwrap_or("无法确认进程身份")
+                        .to_string();
+                    return Err(format!("重启无端口常驻进程失败：{why}"));
+                }
+                if runner.pid().is_none() {
+                    let why = runner
+                        .reason()
+                        .unwrap_or("进程没有启动")
+                        .to_string();
+                    return Err(format!("重启无端口常驻进程失败：{why}"));
+                }
+            }
         }
         self.reporter.report(
             LogLevel::Info,
@@ -2534,6 +2792,24 @@ fn build_launch(input: &ServiceInput) -> Option<LaunchSpec> {
         args: input.launch_args.clone().unwrap_or_default(),
         workdir: clean_optional(input.launch_workdir.clone()),
     })
+}
+
+/// 运行中的本机服务是否有活跃进程/状态（用于禁止运行中切换服务类型，避免绕过身份或重复启动）。
+fn runner_is_active(runner: &LocalRunner) -> bool {
+    runner.pid().is_some()
+        || runner.listening()
+        || !matches!(runner.status_word(), "stopped" | "failed")
+}
+
+/// 停掉一个即将废弃的无端口 runner：先按身份安全 stop_now，确认确实停止后清掉
+/// 它写下的手动停止记录（删除/替换/切模式不该让以后原 id 恢复的服务永不自启）。
+/// 身份未知或没停干净时保留记录，宁可不清理也不乱拉。
+fn stop_and_discard_runner(mut runner: LocalRunner) {
+    let was_process = runner.spec().local_port == 0 && runner.spec().launch.is_some();
+    runner.stop_now();
+    if was_process && runner.pid().is_none() && runner.status_word() == "stopped" {
+        runner.clear_process_record();
+    }
 }
 
 fn launch_eq(a: &Option<LaunchSpec>, b: &Option<LaunchSpec>) -> bool {
@@ -3381,6 +3657,7 @@ mod tests {
                 id: None,
                 name: "只监控".into(),
                 local_port: 18080,
+                process_only: false,
                 launch_exe: None,
                 launch_args: None,
                 launch_workdir: None,
@@ -3404,6 +3681,7 @@ mod tests {
                 id: Some(id.clone()),
                 name: "只监控".into(),
                 local_port: 18080,
+                process_only: false,
                 launch_exe: Some("   ".into()),
                 launch_args: None,
                 launch_workdir: None,
@@ -3870,6 +4148,7 @@ mod tests {
                 id: None,
                 name: "临时服务".into(),
                 local_port: 8123,
+                process_only: false,
                 launch_exe: None,
                 launch_args: None,
                 launch_workdir: None,
@@ -4067,4 +4346,424 @@ mod tests {
         let err = g.restore_deleted(&token).unwrap_err();
         assert!(err.contains("不合法"), "err={err}");
     }
+
+    // ---------- 无端口常驻进程 ----------
+
+    #[test]
+    fn service_input_process_only_defaults_and_validates() {
+        // 老客户端没带 processOnly：缺省 false
+        let old: ServiceInput = serde_json::from_value(serde_json::json!({
+            "id": null, "name": "老服务", "localPort": 8080,
+            "launchExe": null, "launchArgs": null, "launchWorkdir": null,
+            "watch": false, "autostart": false, "note": null
+        }))
+        .unwrap();
+        assert!(!old.process_only, "缺省 processOnly 必须是 false");
+
+        let new: ServiceInput = serde_json::from_value(serde_json::json!({
+            "id": null, "name": "常驻", "localPort": 0, "processOnly": true,
+            "launchExe": "C:/a/app.exe", "launchArgs": null, "launchWorkdir": null,
+            "watch": true, "autostart": false, "note": null
+        }))
+        .unwrap();
+        assert!(new.process_only);
+        let round = serde_json::to_value(&new).unwrap();
+        assert_eq!(round["processOnly"], true);
+
+        let dir = std::env::temp_dir().join(format!(
+            "sx-guardian-process-input-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let mut g = Guardian::new(
+            AppConfig::default(),
+            path.clone(),
+            dir.join("logs"),
+            null_reporter(),
+        );
+
+        let id = g
+            .save_service(ServiceInput {
+                id: None,
+                name: "常驻A".into(),
+                local_port: 0,
+                process_only: true,
+                launch_exe: Some("C:/fake/a.exe".into()),
+                launch_args: None,
+                launch_workdir: None,
+                watch: true,
+                autostart: false,
+                note: None,
+            })
+            .unwrap();
+        // 允许同时存在多个无端口服务（都固定 localPort=0）
+        let id2 = g
+            .save_service(ServiceInput {
+                id: None,
+                name: "常驻B".into(),
+                local_port: 0,
+                process_only: true,
+                launch_exe: Some("C:/fake/b.exe".into()),
+                launch_args: None,
+                launch_workdir: None,
+                watch: false,
+                autostart: true,
+                note: None,
+            })
+            .unwrap();
+        assert_ne!(id, id2);
+
+        let views = g.snapshot();
+        let view = views.iter().find(|v| v.id == id).unwrap();
+        assert!(view.process_only);
+        assert_eq!(view.local_port, 0);
+        let value = serde_json::to_value(view).unwrap();
+        assert_eq!(value["processOnly"], true);
+
+        // 持久化落盘使用 probeKind=process + localPort=0
+        let stored = AppConfig::load(&path).unwrap();
+        let stored_svc = stored.service(&id).unwrap();
+        assert_eq!(stored_svc.probe_kind, config::PROBE_KIND_PROCESS);
+        assert_eq!(stored_svc.local_port, 0);
+        assert!(stored_svc.is_process_only());
+
+        // processOnly=true 却填非 0 端口 → 拒绝
+        let err = g
+            .save_service(ServiceInput {
+                id: None,
+                name: "带端口".into(),
+                local_port: 18080,
+                process_only: true,
+                launch_exe: Some("C:/fake/a.exe".into()),
+                launch_args: None,
+                launch_workdir: None,
+                watch: false,
+                autostart: false,
+                note: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("本机端口") && err.contains("0"), "err={err}");
+
+        // processOnly=true 但没有启动程序 → 拒绝
+        let err = g
+            .save_service(ServiceInput {
+                id: None,
+                name: "没程序".into(),
+                local_port: 0,
+                process_only: true,
+                launch_exe: Some("   ".into()),
+                launch_args: None,
+                launch_workdir: None,
+                watch: false,
+                autostart: false,
+                note: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("启动程序"), "err={err}");
+
+        // 普通模式不许端口 0
+        let err = g
+            .save_service(ServiceInput {
+                id: None,
+                name: "零端口普通".into(),
+                local_port: 0,
+                process_only: false,
+                launch_exe: Some("C:/fake/a.exe".into()),
+                launch_args: None,
+                launch_workdir: None,
+                watch: false,
+                autostart: false,
+                note: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("本机端口"), "err={err}");
+
+        // 停止无端口进程：不走端口 0 探测/杀其他进程；指定 expectedPid 与当前 PID 不一致必须报错
+        let err = g
+            .stop_service(&id, true, Some(std::process::id()))
+            .unwrap_err();
+        assert!(err.contains("未结束任何进程"), "err={err}");
+        assert_eq!(
+            g.stop_service(&id, false, None).unwrap(),
+            StopOutcome::Stopped { pid: None }
+        );
+        assert!(matches!(
+            g.stop_service(&id, false, None).unwrap(),
+            StopOutcome::Stopped { .. }
+        ));
+        assert!(g.service_pid(&id).is_none());
+        let view = g.snapshot().into_iter().find(|v| v.id == id).unwrap();
+        assert_eq!(view.status, "stopped");
+
+        // 进程服务不能用于发布隧道
+        let sid = g
+            .save_server(ServerInput {
+                id: None,
+                name: "测试".into(),
+                host: "example.com".into(),
+                ssh_port: 22,
+                user: "u".into(),
+                key_path: None,
+                vhost_dir: None,
+            })
+            .unwrap();
+        let err = g
+            .add_tunnel(NewTunnelInput {
+                name: "错用进程".into(),
+                service_id: id.clone(),
+                server_id: sid.clone(),
+                remote_port: 19001,
+                url: None,
+                access: Vec::new(),
+                access_user: None,
+                access_hash: None,
+                access_detail: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("无端口常驻进程"), "err={err}");
+        assert!(err.contains("不能用于发布隧道"), "err={err}");
+
+        // 已被隧道引用的服务不能改成进程模式（保住引用关系）
+        let normal = g
+            .save_service(ServiceInput {
+                id: None,
+                name: "端口服务".into(),
+                local_port: 19010,
+                process_only: false,
+                launch_exe: Some("C:/fake/c.exe".into()),
+                launch_args: None,
+                launch_workdir: None,
+                watch: false,
+                autostart: false,
+                note: None,
+            })
+            .unwrap();
+        g.add_tunnel(NewTunnelInput {
+            name: "正常隧道".into(),
+            service_id: normal.clone(),
+            server_id: sid,
+            remote_port: 19002,
+            url: None,
+            access: Vec::new(),
+            access_user: None,
+            access_hash: None,
+            access_detail: None,
+        })
+        .unwrap();
+        let err = g
+            .save_service(ServiceInput {
+                id: Some(normal.clone()),
+                name: "端口服务".into(),
+                local_port: 0,
+                process_only: true,
+                launch_exe: Some("C:/fake/c.exe".into()),
+                launch_args: None,
+                launch_workdir: None,
+                watch: false,
+                autostart: false,
+                note: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("隧道") && err.contains("不能改成无端口常驻进程"), "err={err}");
+        let kept = g.config.service(&normal).unwrap();
+        assert!(!kept.is_process_only());
+        assert_eq!(kept.local_port, 19010);
+    }
+
+    #[test]
+    fn running_service_cannot_switch_to_process_mode() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sx-guardian-process-switch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut g = Guardian::new(
+            AppConfig::default(),
+            dir.join("config.json"),
+            dir.join("logs"),
+            null_reporter(),
+        );
+        let id = g
+            .save_service(ServiceInput {
+                id: None,
+                name: "只监控".into(),
+                local_port: port,
+                process_only: false,
+                launch_exe: None,
+                launch_args: None,
+                launch_workdir: None,
+                watch: false,
+                autostart: false,
+                note: None,
+            })
+            .unwrap();
+        let mut running = false;
+        for _ in 0..40 {
+            g.poll();
+            if g.snapshot()[0].status == "running" {
+                running = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(running, "监听端口上的服务应显示 running");
+
+        let err = g
+            .save_service(ServiceInput {
+                id: Some(id.clone()),
+                name: "只监控".into(),
+                local_port: 0,
+                process_only: true,
+                launch_exe: Some("C:/fake/a.exe".into()),
+                launch_args: None,
+                launch_workdir: None,
+                watch: false,
+                autostart: false,
+                note: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("正在运行") || err.contains("不能切换"), "err={err}");
+        assert!(!g.config.service(&id).unwrap().is_process_only());
+        drop(listener);
+    }
+
+    #[test]
+    fn process_service_tunnel_is_never_launched() {
+        let dir = std::env::temp_dir().join(format!(
+            "sx-guardian-process-tunnel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = AppConfig::default();
+        cfg.servers.push(ServerConfig {
+            id: "srv-1".into(),
+            name: "香港".into(),
+            host: "a.example.com".into(),
+            ssh_port: 22,
+            user: "root".into(),
+            key_path: None,
+            vhost_dir: None,
+        });
+        cfg.services.push(LocalService {
+            id: "svc-p".into(),
+            name: "常驻".into(),
+            local_port: 0,
+            probe_kind: config::PROBE_KIND_PROCESS.into(),
+            launch: Some(LaunchSpec {
+                exe: "C:/fake/no-such.exe".into(),
+                args: String::new(),
+                workdir: None,
+            }),
+            watch: false,
+            autostart: false,
+            note: None,
+        });
+        cfg.tunnels.push(Tunnel {
+            id: "tun-p".into(),
+            name: "手工写坏的隧道".into(),
+            service_id: "svc-p".into(),
+            server_id: "srv-1".into(),
+            remote_port: 18080,
+            url: Some("a.example.com".into()),
+            key_path: None,
+            access: Vec::new(),
+            access_user: None,
+            access_hash: None,
+            access_detail: None,
+            enabled: true,
+            preset: config::DEFAULT_PRESET.to_string(),
+        });
+        let mut g = Guardian::new(
+            cfg,
+            dir.join("config.json"),
+            dir.join("logs"),
+            null_reporter(),
+        );
+        g.poll();
+        assert!(g.tunnels.is_empty(), "进程服务不能拉起隧道");
+        let view = g.tunnel_snapshot().remove(0);
+        assert_eq!(view.status, "error");
+    }
+
+
+    #[test]
+    fn discarded_process_runner_clears_manual_stop_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "sx-guardian-process-record-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_dir = dir.join("logs");
+        let mut g = Guardian::new(
+            AppConfig::default(),
+            dir.join("config.json"),
+            log_dir.clone(),
+            null_reporter(),
+        );
+        let id = g
+            .save_service(ServiceInput {
+                id: None,
+                name: "常驻".into(),
+                local_port: 0,
+                process_only: true,
+                launch_exe: Some("C:/fake/a.exe".into()),
+                launch_args: None,
+                launch_workdir: None,
+                watch: true,
+                autostart: false,
+                note: None,
+            })
+            .unwrap();
+        // 用户主动停止现行服务：manual_stop 记录保留，不能被清理
+        g.stop_service(&id, false, None).unwrap();
+        let record = log_dir.join(format!("process-{id}.json"));
+        assert!(record.exists(), "手动停止应保留进程状态记录：{record:?}");
+        // 删除（废弃）该服务：确认停止后清掉 manual_stop 记录，原 id 恢复后还能按 autostart 启动
+        g.remove_service(&id).unwrap();
+        assert!(!record.exists(), "废弃 runner 清理后不应残留 manual_stop 记录");
+    }
+
+
+    #[test]
+    fn remove_service_rejects_unconfirmed_process_service() {
+        let dir = std::env::temp_dir().join(format!(
+            "sx-guardian-remove-process-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        // 放一份损坏的进程状态记录：runner 恢复时身份不明 -> failed，删除必须被拒绝
+        std::fs::write(log_dir.join("process-svc-p.json"), "{坏记录").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.services.push(LocalService {
+            id: "svc-p".into(),
+            name: "常驻".into(),
+            local_port: 0,
+            probe_kind: config::PROBE_KIND_PROCESS.into(),
+            launch: Some(LaunchSpec {
+                exe: "C:/fake/a.exe".into(),
+                args: String::new(),
+                workdir: None,
+            }),
+            watch: true,
+            autostart: false,
+            note: None,
+        });
+        let mut g = Guardian::new(
+            cfg,
+            dir.join("config.json"),
+            log_dir,
+            null_reporter(),
+        );
+        let err = g.remove_service("svc-p").unwrap_err();
+        assert!(err.contains("未确认停止") || err.contains("先"), "err={err}");
+        assert!(g.config.service("svc-p").is_some(), "拒绝删除后配置还在");
+    }
+
 }

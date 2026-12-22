@@ -267,6 +267,7 @@ fn keep_alive_claim_watch_revive_and_explicit_stop() {
         id: Some("svc-1".into()),
         name: "保活测试服务".into(),
         local_port: port,
+        process_only: false,
         launch_exe: Some(wrapper.display().to_string()),
         launch_args: Some(String::new()),
         launch_workdir: Some(dir.display().to_string()),

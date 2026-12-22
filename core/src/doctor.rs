@@ -483,21 +483,76 @@ fn step_ports(req: &DoctorRequest) -> StepResult {
     let down: Vec<&DoctorService> = req.services.iter().filter(|s| s.health == "down").collect();
     let unknown = n - up - down.len();
 
+    // 无端口常驻进程（localPort=0）看的是程序是否存活，不按端口不通来报
+    let port_services: Vec<&DoctorService> = req
+        .services
+        .iter()
+        .filter(|s| s.local_port != 0)
+        .collect();
+    let process_services: Vec<&DoctorService> = req
+        .services
+        .iter()
+        .filter(|s| s.local_port == 0)
+        .collect();
+    let down_port: Vec<&DoctorService> = down.iter().copied().filter(|s| s.local_port != 0).collect();
+    let down_process: Vec<&DoctorService> = down.iter().copied().filter(|s| s.local_port == 0).collect();
+
     if down.is_empty() {
-        let mut detail = format!("{n} 台服务里 {up} 台端口正常");
+        let mut detail = if process_services.is_empty() {
+            format!("{n} 台服务里 {up} 台端口正常")
+        } else if port_services.is_empty() {
+            format!("{n} 台常驻进程里 {up} 台运行正常")
+        } else {
+            let port_up = port_services.iter().filter(|s| s.health == "up").count();
+            let process_up = process_services.iter().filter(|s| s.health == "up").count();
+            format!(
+                "{} 台端口服务里 {port_up} 台端口正常，{} 台常驻进程里 {process_up} 台运行正常",
+                port_services.len(),
+                process_services.len()
+            )
+        };
         if unknown > 0 {
             detail.push_str(&format!("，{unknown} 台尚未探测到"));
         }
         StepResult::pass(format!("{detail}。"))
-    } else {
-        let names = down
+    } else if down_process.is_empty() {
+        let names = down_port
             .iter()
             .map(|s| s.name.as_str())
             .collect::<Vec<_>>()
             .join("、");
         StepResult::fail(
-            format!("{n} 台服务中 {} 台端口不通：{names}。", down.len()),
+            format!("{n} 台服务中 {} 台端口不通：{names}。", down_port.len()),
             "请先启动这些本机服务；启动后仍不通，请查看服务自身的日志。",
+        )
+    } else if down_port.is_empty() {
+        let names = down_process
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        StepResult::fail(
+            format!("{n} 台常驻进程中 {} 台未运行：{names}。", down_process.len()),
+            "请先启动这些常驻程序；启动后仍未运行，请查看程序自身的日志。",
+        )
+    } else {
+        let port_names = down_port
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        let process_names = down_process
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        StepResult::fail(
+            format!(
+                "{n} 台服务中 {} 台端口不通：{port_names}；{} 台常驻进程未运行：{process_names}。",
+                down_port.len(),
+                down_process.len()
+            ),
+            "请先启动这些本机服务和常驻程序；启动后仍不通/未运行，请查看各自的日志。",
         )
     }
 }
@@ -589,6 +644,8 @@ fn step_tunnels(req: &DoctorRequest) -> StepResult {
         let mut why: Vec<String> = Vec::new();
         if !has_service(req, &tun.service_id) {
             why.push("本机服务已不存在".into());
+        } else if service_is_process_only(req, &tun.service_id) {
+            why.push("本机服务是无端口常驻进程，不能用于发布隧道".into());
         }
         if find_server(&servers, &tun.server_id).is_none() {
             why.push("云端服务器已不存在".into());
@@ -1517,6 +1574,18 @@ fn has_service(req: &DoctorRequest, id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 这台服务是不是无端口常驻进程（实时快照 localPort=0，或离线配置里 probeKind=process）。
+fn service_is_process_only(req: &DoctorRequest, id: &str) -> bool {
+    if let Some(svc) = req.services.iter().find(|s| s.id == id) {
+        return svc.local_port == 0;
+    }
+    req.config
+        .as_ref()
+        .and_then(|config| config.service(id))
+        .map(|svc| svc.is_process_only() || svc.probe_kind == crate::config::PROBE_KIND_PROCESS)
+        .unwrap_or(false)
+}
+
 /// 站点目录解析（D0 第 12 条）：server.vhostDir → 识别结果 → 环境变量/默认。
 fn resolve_vhost_dir(req: &DoctorRequest, server: &ServerConfig) -> String {
     fn clean(raw: &str) -> Option<String> {
@@ -2238,4 +2307,39 @@ mod tests {
         assert!(step.detail.chars().count() <= DETAIL_MAX_CHARS);
         assert!(step.advice.chars().count() <= ADVICE_MAX_CHARS);
     }
+
+    #[test]
+    fn ports_step_process_services_and_tunnel_guard() {
+        let dir = test_dir("portsproc");
+        let mut req = base_request(&dir);
+        req.services = vec![DoctorService {
+            id: "svc-p".into(),
+            name: "常驻程序".into(),
+            local_port: 0,
+            health: "down".into(),
+        }];
+        let result = step_ports(&req);
+        assert_eq!(result.status, DoctorStatus::Fail);
+        assert!(result.detail.contains("常驻进程"), "detail={}", result.detail);
+        assert!(result.detail.contains("未运行"), "detail={}", result.detail);
+        assert!(result.advice.contains("启动"), "advice={}", result.advice);
+
+        req.services[0].health = "up".into();
+        let result = step_ports(&req);
+        assert_eq!(result.status, DoctorStatus::Pass);
+        assert!(result.detail.contains("常驻进程"), "detail={}", result.detail);
+        assert!(result.detail.contains("运行正常"), "detail={}", result.detail);
+
+        // 隧道引用了无端口常驻进程：tunnels 步要标出来
+        let mut req2 = base_request(&dir);
+        req2.services = req.services.clone();
+        let mut t = tun("t1", Some("a.example.com"), true, "running");
+        t.service_id = "svc-p".into();
+        req2.tunnels = vec![t];
+        let result = step_tunnels(&req2);
+        assert_eq!(result.status, DoctorStatus::Fail);
+        assert!(result.detail.contains("无端口常驻进程"), "detail={}", result.detail);
+        cleanup_dir(&dir);
+    }
+
 }

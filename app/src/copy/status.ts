@@ -51,6 +51,24 @@ export const SERVICE_STATUS_META: Record<ServiceStatus, StatusMeta> = {
   },
 };
 
+/** 无端口常驻进程的状态词：只看程序是否存活，不涉及端口监听 */
+export function serviceStatusMeta(
+  status: ServiceStatus,
+  processOnly?: boolean,
+): StatusMeta {
+  if (!processOnly) return SERVICE_STATUS_META[status];
+  if (status === "not_listening") {
+    return { word: "程序未运行", sentence: "常驻程序没在跑" };
+  }
+  if (status === "starting") {
+    return { word: "启动中", sentence: "正在启动程序" };
+  }
+  if (status === "running") {
+    return { word: "运行中", sentence: "程序在运行" };
+  }
+  return SERVICE_STATUS_META[status];
+}
+
 export const TUNNEL_STATUS_META: Record<TunnelStatus, StatusMeta> = {
   running: {
     word: "发布中",

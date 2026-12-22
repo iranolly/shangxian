@@ -143,14 +143,21 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ServiceCmd {
-    /// 新增：cli service add --name X --port 8188 [--exe 程序] [--args 参数] [--workdir 目录]
+    /// 新增：cli service add --name X (--port 8188 | --process-only --exe 程序) [--args 参数] [--workdir 目录]
+    #[command(after_help = "例：
+  cli service add --name 我的网站 --port 8188 --exe C:\\path\\python.exe --args \"main.py\" --watch
+  cli service add --name 常驻助手 --process-only --exe C:\\path\\agent.exe --args \"--run\" --watch
+--port 与 --process-only 只能二选一；--process-only 必须同时写 --exe（看护无端口常驻进程）")]
     Add {
         #[arg(long)]
         name: String,
-        /// 本机端口
-        #[arg(long)]
-        port: u16,
-        /// 启动程序（不填 = 只监控，不自动启动）
+        /// 本机端口（端口服务用；与 --process-only 互斥）
+        #[arg(long, conflicts_with = "process_only")]
+        port: Option<u16>,
+        /// 无端口常驻进程（不监听端口，只按进程是否活着看护；必须配 --exe；与 --port 互斥）
+        #[arg(long = "process-only", conflicts_with = "port")]
+        process_only: bool,
+        /// 启动程序（端口服务不填 = 只监控，不自动启动；--process-only 必填）
         #[arg(long)]
         exe: Option<String>,
         #[arg(long, default_value = "")]
@@ -171,6 +178,7 @@ enum ServiceCmd {
         id: String,
         #[arg(long)]
         name: Option<String>,
+        /// 本机端口（不传 = 保持原样；无端口常驻进程不能设置）
         #[arg(long)]
         port: Option<u16>,
         #[arg(long)]
@@ -609,11 +617,147 @@ fn run(cli: &Cli) -> Result<i32, String> {
 
 // ---------- 各命令实现 ----------
 
+/// 组装 service add 要提交的 save_service 参数。
+/// `--port` 与 `--process-only` 互斥；`--process-only` 是不监听端口的常驻进程，
+/// 提交时 `localPort` 固定为 0、`processOnly` 为 true，并且必须填写 `--exe`
+/// （看护进程必须知道要拉起的程序）。
+fn service_add_params(
+    name: &str,
+    port: Option<u16>,
+    process_only: bool,
+    exe: Option<&str>,
+    args: &str,
+    workdir: Option<&str>,
+    watch: bool,
+    autostart: bool,
+    note: Option<&str>,
+) -> Result<Value, String> {
+    if process_only && port.is_some() {
+        return Err(
+            "--port 与 --process-only 只能二选一：端口服务用 --port，无端口常驻进程用 --process-only"
+                .into(),
+        );
+    }
+    if !process_only {
+        let Some(p) = port else {
+            return Err(
+                "请填写 --port（端口服务），或加 --process-only 登记无端口常驻进程".into(),
+            );
+        };
+        if p == 0 {
+            return Err(
+                "本机端口不能为 0；无端口常驻进程请改用 --process-only --exe <启动程序>".into(),
+            );
+        }
+    }
+    let exe = exe.map(str::trim).filter(|s| !s.is_empty());
+    if process_only && exe.is_none() {
+        return Err(
+            "--process-only 必须同时写 --exe <启动程序>（无端口常驻进程要靠它拉起和看护）".into(),
+        );
+    }
+    let local_port = if process_only {
+        0
+    } else {
+        port.unwrap_or(0)
+    };
+    Ok(json!({
+        "id": null,
+        "name": name,
+        "localPort": local_port,
+        "processOnly": process_only,
+        "launchExe": exe,
+        "launchArgs": args,
+        "launchWorkdir": workdir,
+        "watch": watch,
+        "autostart": autostart,
+        "note": note,
+    }))
+}
+
+/// 组装 service edit 要提交的 save_service 参数：没写的字段一律从旧值抄。
+/// 重点是模式：旧服务是无端口常驻进程时继续保持 `processOnly=true`、`localPort=0`，
+/// 不传 `--port` 也不会被误改成端口服务；无端口进程服务不接受 `--port`（不做模式转换）。
+fn service_edit_params(
+    id: &str,
+    old: &Value,
+    name: Option<&str>,
+    port: Option<u16>,
+    exe: Option<&str>,
+    args: Option<&str>,
+    workdir: Option<&str>,
+    watch: Option<bool>,
+    autostart: Option<bool>,
+    note: Option<&str>,
+) -> Result<Value, String> {
+    let process_only = bool_of(old, "processOnly");
+    if process_only && port.is_some() {
+        return Err(format!(
+            "「{id}」是无端口常驻进程服务（--process-only），不能设置 --port；需要端口服务请另外登记一台"
+        ));
+    }
+    let local_port = if process_only {
+        0
+    } else {
+        match port {
+            Some(0) => {
+                return Err(
+                    "本机端口不能为 0；无端口常驻进程请另外登记一台并加 --process-only --exe <启动程序>"
+                        .into(),
+                )
+            }
+            Some(p) => p,
+            None => num_of(old, "localPort") as u16,
+        }
+    };
+    let launch_exe = exe
+        .map(|s| s.to_string())
+        .or_else(|| opt_str(old, "launchExe"))
+        .and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        });
+    if process_only && launch_exe.is_none() {
+        return Err(format!(
+            "「{id}」是无端口常驻进程服务，必须配置 --exe <启动程序>"
+        ));
+    }
+    Ok(json!({
+        "id": id,
+        "name": name.map(|s| s.to_string()).unwrap_or_else(|| str_of(old, "name")),
+        "localPort": local_port,
+        "processOnly": process_only,
+        "launchExe": launch_exe,
+        "launchArgs": args.map(|s| s.to_string()).or_else(|| opt_str(old, "launchArgs")).unwrap_or_default(),
+        "launchWorkdir": workdir.map(|s| s.to_string()).or_else(|| opt_str(old, "launchWorkdir")),
+        "watch": watch.unwrap_or_else(|| bool_of(old, "watch")),
+        "autostart": autostart.unwrap_or_else(|| bool_of(old, "autostart")),
+        "note": note.map(|s| s.to_string()).or_else(|| opt_str(old, "note")),
+    }))
+}
+
+/// 无端口常驻进程没有本机端口，不能发布成隧道（非端口程序不发布）。
+fn ensure_service_publishable(svc: &Value) -> Result<(), String> {
+    if bool_of(svc, "processOnly") {
+        return Err(format!(
+            "「{}」（{}）是无端口常驻进程，没有本机端口，不能发布成隧道",
+            str_of(svc, "name"),
+            str_of(svc, "id")
+        ));
+    }
+    Ok(())
+}
+
 fn service_cmd(sub: &ServiceCmd, want_json: bool) -> Result<(), String> {
     match sub {
         ServiceCmd::Add {
             name,
             port,
+            process_only,
             exe,
             args,
             workdir,
@@ -621,21 +765,28 @@ fn service_cmd(sub: &ServiceCmd, want_json: bool) -> Result<(), String> {
             autostart,
             note,
         } => {
-            let v = call(
-                "save_service",
-                json!({
-                    "id": null,
-                    "name": name,
-                    "localPort": port,
-                    "launchExe": exe,
-                    "launchArgs": args,
-                    "launchWorkdir": workdir,
-                    "watch": watch,
-                    "autostart": autostart,
-                    "note": note,
-                }),
+            let params = service_add_params(
+                name,
+                *port,
+                *process_only,
+                exe.as_deref(),
+                args,
+                workdir.as_deref(),
+                *watch,
+                *autostart,
+                note.as_deref(),
             )?;
-            done(want_json, &v, &format!("✓ 已登记本机服务「{name}」（id={}）", id_of(&v)));
+            let v = call("save_service", params)?;
+            let kind = if *process_only {
+                "无端口常驻进程"
+            } else {
+                "本机服务"
+            };
+            done(
+                want_json,
+                &v,
+                &format!("✓ 已登记{kind}「{name}」（id={}）", id_of(&v)),
+            );
         }
         ServiceCmd::Edit {
             id,
@@ -649,20 +800,19 @@ fn service_cmd(sub: &ServiceCmd, want_json: bool) -> Result<(), String> {
             autostart,
         } => {
             let old = find_service(id)?;
-            let v = call(
-                "save_service",
-                json!({
-                    "id": id,
-                    "name": name.clone().unwrap_or_else(|| str_of(&old, "name")),
-                    "localPort": port.unwrap_or_else(|| num_of(&old, "localPort") as u16),
-                    "launchExe": exe.clone().or_else(|| opt_str(&old, "launchExe")),
-                    "launchArgs": args.clone().or_else(|| opt_str(&old, "launchArgs")).unwrap_or_default(),
-                    "launchWorkdir": workdir.clone().or_else(|| opt_str(&old, "launchWorkdir")),
-                    "watch": watch.unwrap_or_else(|| bool_of(&old, "watch")),
-                    "autostart": autostart.unwrap_or_else(|| bool_of(&old, "autostart")),
-                    "note": note.clone().or_else(|| opt_str(&old, "note")),
-                }),
+            let params = service_edit_params(
+                id,
+                &old,
+                name.as_deref(),
+                *port,
+                exe.as_deref(),
+                args.as_deref(),
+                workdir.as_deref(),
+                *watch,
+                *autostart,
+                note.as_deref(),
             )?;
+            let v = call("save_service", params)?;
             done(want_json, &v, &format!("✓ 已修改本机服务「{id}」"));
         }
         ServiceCmd::Start { id } => {
@@ -765,6 +915,7 @@ fn tunnel_cmd(sub: &TunnelCmd, want_json: bool) -> Result<(), String> {
                 false,
             )?;
             let svc = find_service(service)?;
+            ensure_service_publishable(&svc)?;
             let svc_name = str_of(&svc, "name");
             let name = name
                 .clone()
@@ -2014,6 +2165,7 @@ fn snapshot() -> Result<Value, String> {
                 "id": s.id,
                 "name": s.name,
                 "localPort": s.local_port,
+                "processOnly": offline_process_only(&s.probe_kind, s.local_port),
                 "status": "unknown",
                 "watch": s.watch,
                 "autostart": s.autostart,
@@ -2070,6 +2222,12 @@ fn snapshot() -> Result<Value, String> {
         "tunnels": tunnels,
         "servers": servers,
     }))
+}
+
+/// 离线快照里判断一台服务是不是无端口常驻进程：
+/// 配置里持久化的就是这两个条件（`probeKind == "process"` 且本机端口为 0）。
+fn offline_process_only(probe_kind: &str, local_port: u16) -> bool {
+    probe_kind == "process" && local_port == 0
 }
 
 /// 离线读配置（只读命令的兵库）：读不出来就报错，不再默默当空配置。
@@ -2583,6 +2741,15 @@ fn print_status(snap: &Value) {
     print_servers(snap);
 }
 
+/// 列表里显示的端口：无端口常驻进程显示「无端口」，不把进程服务说成端口 0。
+fn service_port_label(s: &Value) -> String {
+    if bool_of(s, "processOnly") || num_of(s, "localPort") == 0 {
+        "无端口".to_string()
+    } else {
+        num_of(s, "localPort").to_string()
+    }
+}
+
 fn print_services(snap: &Value) {
     let list = snap["services"].as_array().cloned().unwrap_or_default();
     println!("本机服务 {} 台：", list.len());
@@ -2591,7 +2758,7 @@ fn print_services(snap: &Value) {
             "  [{}] {} 本机端口 {}   {}{}",
             pad(service_word(s["status"].as_str().unwrap_or("")), 12),
             pad(&format!("{}（{}）", str_of(&s, "name"), str_of(&s, "id")), 26),
-            pad(&num_of(&s, "localPort").to_string(), 6),
+            pad(&service_port_label(&s), 6),
             if s["launchExe"].is_null() {
                 "仅监控，不自动启动".to_string()
             } else {
@@ -2738,6 +2905,7 @@ const GUIDE: &str = r#"# 上线助手命令行速查（给 AI agent）
 
 ## 配置类
     cli service add --name 我的网站 --port 8188 --exe C:\path\python.exe --args "main.py" --watch
+    cli service add --name 常驻进程 --process-only --exe C:\path\agent.exe --args "--run" --watch
     cli service edit <服务id> --port 8189 --watch true
     cli service edit <服务id> --watch false              # --watch / --autostart 也可以不带值（= 开启）
     cli tunnel add --service <服务id> --server <服务器id> --remote-port 13000 --url 我的域名.com
@@ -2751,6 +2919,7 @@ const GUIDE: &str = r#"# 上线助手命令行速查（给 AI agent）
     echo 服务器密码 | cli server setup-key <服务器id>     # 使用密码登录一次，自动配置免密登录
 - --access 仅支持 password / ip / none，拼写错误会直接报错（不会静默变成「无保护」）；--access= 这种空值也会直接报错，如需取消保护请写 --access none。
 - --access-password 必须配 --access password，--access-ips 必须配 --access ip，不匹配会报错。
+- 无端口常驻进程：`cli service add --process-only --exe <程序>`，与 `--port` 只能二选一，`--exe` 必填；没有端口，不能发布成隧道；不支持启动即退的脱离式进程。`service edit` 保持原模式，无端口进程服务不能设 `--port`。
 - 每次修改后都会回显最终保护状态，例如「访问保护：密码 + 白名单（只允许指定 IP），已生效」。
 
 ## 配置备份（导出 / 导入）
@@ -3337,5 +3506,186 @@ mod tests {
             None
         );
         assert_eq!(import_doc_version(&json!({})), None);
+    }
+
+    #[test]
+    fn service_add_process_only_and_port_are_mutually_exclusive() {
+        // 只写 --process-only：解析成无端口常驻进程，端口为空
+        let cli = Cli::try_parse_from([
+            "cli", "service", "add", "--name", "常驻", "--process-only", "--exe", "C:/x/a.exe",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Service {
+                sub: ServiceCmd::Add { port, process_only, exe, .. },
+            } => {
+                assert!(process_only);
+                assert!(port.is_none());
+                assert_eq!(exe.as_deref(), Some("C:/x/a.exe"));
+            }
+            _ => panic!("应该解析成 service add"),
+        }
+        // 只写 --port：普通端口服务
+        let cli = Cli::try_parse_from(["cli", "service", "add", "--name", "站点", "--port", "8188"])
+            .unwrap();
+        match cli.cmd {
+            Cmd::Service {
+                sub: ServiceCmd::Add { port, process_only, .. },
+            } => {
+                assert_eq!(port, Some(8188));
+                assert!(!process_only);
+            }
+            _ => panic!("应该解析成 service add"),
+        }
+        // 两个同时写：clap 直接拒绝（明确互斥）
+        let err = Cli::try_parse_from([
+            "cli", "service", "add", "--name", "x", "--port", "8188", "--process-only", "--exe",
+            "a.exe",
+        ])
+        .err()
+        .map(|e| e.to_string())
+        .unwrap();
+        assert!(err.contains("--port") && err.contains("--process-only"), "{err}");
+        // edit 没有模式切换参数，不提供 --process-only
+        assert!(Cli::try_parse_from([
+            "cli", "service", "edit", "svc-1", "--process-only"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn service_add_params_checks_mode_and_required_fields() {
+        // 两个都没写：报错并教用户二选一
+        let err = service_add_params("x", None, false, None, "", None, false, false, None).unwrap_err();
+        assert!(err.contains("--port") && err.contains("--process-only"), "{err}");
+        // 端口 0 不算无端口服务，不能蒙混过关
+        let err = service_add_params("x", Some(0), false, None, "", None, false, false, None).unwrap_err();
+        assert!(err.contains("--process-only"), "{err}");
+        // --process-only 必须带 --exe（空、空白也不行）
+        assert!(service_add_params("x", None, true, None, "", None, false, false, None).is_err());
+        assert!(service_add_params("x", None, true, Some("   "), "", None, false, false, None).is_err());
+        // 直接喂冲突组合也要拦（不只靠 clap）
+        assert!(service_add_params("x", Some(8188), true, Some("a.exe"), "", None, false, false, None).is_err());
+        // 端口服务：processOnly=false、localPort 原样、无 exe 也可以（只监控）
+        let v = service_add_params("站点", Some(8188), false, None, "", None, false, false, None).unwrap();
+        assert_eq!(v["localPort"], 8188);
+        assert_eq!(v["processOnly"], false);
+        assert!(v["launchExe"].is_null());
+        // 无端口常驻进程：localPort=0、processOnly=true、带启动程序
+        let v = service_add_params(
+            "看护",
+            None,
+            true,
+            Some("C:/x/a.exe"),
+            "--run",
+            Some("C:/x"),
+            true,
+            false,
+            Some("备注"),
+        )
+        .unwrap();
+        assert_eq!(v["localPort"], 0);
+        assert_eq!(v["processOnly"], true);
+        assert_eq!(v["launchExe"], "C:/x/a.exe");
+        assert_eq!(v["launchArgs"], "--run");
+        assert_eq!(v["launchWorkdir"], "C:/x");
+        assert_eq!(v["watch"], true);
+        assert_eq!(v["note"], "备注");
+    }
+
+    #[test]
+    fn service_edit_keeps_original_mode() {
+        let old = json!({
+            "id": "svc-1",
+            "name": "看护",
+            "localPort": 0,
+            "processOnly": true,
+            "launchExe": "C:/x/a.exe",
+            "launchArgs": "--run",
+            "launchWorkdir": "C:/x",
+            "watch": true,
+            "autostart": false,
+            "note": "旧备注",
+        });
+        // 只改备注：模式、端口、启动信息、开关全部保持
+        let p = service_edit_params(
+            "svc-1", &old, None, None, None, None, None, None, None, Some("新备注"),
+        )
+        .unwrap();
+        assert_eq!(p["processOnly"], true);
+        assert_eq!(p["localPort"], 0);
+        assert_eq!(p["launchExe"], "C:/x/a.exe");
+        assert_eq!(p["launchArgs"], "--run");
+        assert_eq!(p["launchWorkdir"], "C:/x");
+        assert_eq!(p["watch"], true);
+        assert_eq!(p["autostart"], false);
+        assert_eq!(p["note"], "新备注");
+        // 无端口进程服务不接受 --port（不静默改成端口服务，也不弄成端口 0 的端口服务）
+        let err = service_edit_params("svc-1", &old, None, Some(8188), None, None, None, None, None, None)
+            .unwrap_err();
+        assert!(err.contains("--process-only"), "{err}");
+        // 无端口进程服务如果把启动程序清空，必须拦下
+        let err = service_edit_params("svc-1", &old, None, None, Some(""), None, None, None, None, None)
+            .unwrap_err();
+        assert!(err.contains("--exe"), "{err}");
+        // 普通端口服务：不传 --port 时保留旧端口，processOnly 明确为 false
+        let old2 = json!({
+            "id": "svc-2",
+            "name": "站点",
+            "localPort": 8188,
+            "launchExe": "C:/x/site.exe",
+            "watch": true,
+            "autostart": false,
+        });
+        let p = service_edit_params("svc-2", &old2, None, None, None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(p["processOnly"], false);
+        assert_eq!(p["localPort"], 8188);
+        let p = service_edit_params("svc-2", &old2, None, Some(8189), None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(p["localPort"], 8189);
+        assert_eq!(p["processOnly"], false);
+        // 端口服务也不允许把端口改成 0
+        assert!(service_edit_params("svc-2", &old2, None, Some(0), None, None, None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn offline_process_only_uses_persisted_probe_kind_and_port() {
+        assert!(offline_process_only("process", 0));
+        // 只有其中一半条件不算无端口进程
+        assert!(!offline_process_only("process", 8188));
+        assert!(!offline_process_only("tcp", 0));
+        assert!(!offline_process_only("http", 8188));
+        assert!(!offline_process_only("tcp", 30141));
+    }
+
+    #[test]
+    fn process_only_service_is_not_printed_as_port_zero() {
+        assert_eq!(
+            service_port_label(&json!({"processOnly": true, "localPort": 0})),
+            "无端口"
+        );
+        assert_eq!(
+            service_port_label(&json!({"processOnly": false, "localPort": 8188})),
+            "8188"
+        );
+        // 旧配置没有 processOnly 字段：端口照旧显示
+        assert_eq!(service_port_label(&json!({"localPort": 30141})), "30141");
+    }
+
+    #[test]
+    fn process_only_service_cannot_publish_tunnel() {
+        let err = ensure_service_publishable(
+            &json!({"id": "svc-1", "name": "看护", "processOnly": true, "localPort": 0}),
+        )
+        .unwrap_err();
+        assert!(err.contains("无端口常驻进程"), "{err}");
+        assert!(err.contains("不能发布"), "{err}");
+        // 普通端口服务、老配置（没有 processOnly 字段）照旧可以发布
+        assert!(ensure_service_publishable(
+            &json!({"id": "svc-2", "name": "站点", "processOnly": false, "localPort": 8188})
+        )
+        .is_ok());
+        assert!(ensure_service_publishable(&json!({"id": "svc-3", "name": "老服务", "localPort": 8188})).is_ok());
     }
 }

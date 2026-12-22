@@ -52,13 +52,17 @@ fn default_preset() -> String {
 /// 本机服务探测方式的默认值：TCP。
 pub const DEFAULT_PROBE_KIND: &str = "tcp";
 
+/// 无端口常驻进程的持久化探测方式标记：必须配 `local_port = 0`。
+/// 运行层的 `probe_kind_enum` 仍按原来的 TCP 兜底，进程语义由 runner 按端口 0 处理。
+pub const PROBE_KIND_PROCESS: &str = "process";
+
 fn default_probe_kind() -> String {
     DEFAULT_PROBE_KIND.to_string()
 }
 
-/// 探测方式是否程序认识（`tcp` 只看能不能连上，`http` 要一个响应）。
+/// 探测方式是否程序认识（`tcp` 只看能不能连上，`http` 要一个响应，`process` 是无端口常驻进程）。
 pub fn is_known_probe_kind(value: &str) -> bool {
-    matches!(value, "tcp" | "http")
+    matches!(value, "tcp" | "http" | PROBE_KIND_PROCESS)
 }
 
 /// 归一探测方式：认得的原样返回，认不得的一律换成 `"tcp"`（读配置时用）。
@@ -319,7 +323,8 @@ pub struct LocalService {
     pub name: String,
     /// 本机端口
     pub local_port: u16,
-    /// 探测方式：`"tcp"`（默认，只看能不能连上）| `"http"`（要一个 HTTP 响应）。
+    /// 探测方式：`"tcp"`（默认，只看能不能连上）| `"http"`（要一个 HTTP 响应）|
+    /// `"process"`（无端口常驻进程，必须配 `local_port = 0` 且有启动程序）。
     /// 非法值读时归一成 `"tcp"` 并记 warn 事件（D1 §14.6）。
     #[serde(default = "default_probe_kind")]
     pub probe_kind: String,
@@ -338,12 +343,26 @@ pub struct LocalService {
 
 impl LocalService {
     /// 配置里的探测方式 → `probe` 模块的枚举（认不得按 TCP；读配置时已经归一过）。
+    /// 无端口常驻进程仍走原来的 TCP 兜底，不新增 ProbeKind 枚举值。
     pub fn probe_kind_enum(&self) -> crate::probe::ProbeKind {
         if self.probe_kind == "http" {
             crate::probe::ProbeKind::Http
         } else {
             crate::probe::ProbeKind::Tcp
         }
+    }
+
+    /// 是否是无端口常驻进程（持久化约定：`probe_kind == "process"` 且 `local_port == 0`）。
+    pub fn is_process_only(&self) -> bool {
+        self.probe_kind == PROBE_KIND_PROCESS && self.local_port == 0
+    }
+
+    /// 是否填了非空的启动程序（`launch.exe` 去掉空白后不能为空）。
+    pub fn has_launch_exe(&self) -> bool {
+        self.launch
+            .as_ref()
+            .map(|launch| !launch.exe.trim().is_empty())
+            .unwrap_or(false)
     }
 }
 
@@ -672,6 +691,13 @@ pub fn normalize_config(cfg: &mut AppConfig) -> Vec<String> {
     let mut bad_probe = false;
     for service in &mut cfg.services {
         if !is_known_probe_kind(&service.probe_kind) {
+            service.probe_kind = default_probe_kind();
+            bad_probe = true;
+        }
+        // 无端口常驻进程必须没有端口：标记了 process 却还带着非 0 端口时，
+        // 按普通端口服务恢复（保住端口），不把用户本来能用的端口服务悄悄改成进程模式。
+        // 反方向（普通探测配 0 端口）不在这里猜成进程模式：旧配置/导入交给校验明确拒绝。
+        if service.probe_kind == PROBE_KIND_PROCESS && service.local_port != 0 {
             service.probe_kind = default_probe_kind();
             bad_probe = true;
         }
@@ -1848,4 +1874,74 @@ mod tests {
         let err = resolve_data_dir(&exe, None, false, None, None).unwrap_err();
         assert!(err.to_string().contains("LOCALAPPDATA"), "err={err}");
     }
+
+    // ---------- 无端口常驻进程（probeKind=process） ----------
+
+    #[test]
+    fn process_probe_kind_round_trips_and_inconsistent_falls_back() {
+        let dir = temp_dir("process-kind");
+        let path = dir.join("config.json");
+        let service = LocalService {
+            id: "svc-p".into(),
+            name: "常驻程序".into(),
+            local_port: 0,
+            probe_kind: PROBE_KIND_PROCESS.into(),
+            launch: Some(LaunchSpec {
+                exe: "C:/a/app.exe".into(),
+                args: String::new(),
+                workdir: None,
+            }),
+            watch: true,
+            autostart: false,
+            note: None,
+        };
+        let cfg = AppConfig {
+            services: vec![service],
+            ..AppConfig::default()
+        };
+        cfg.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"probeKind\": \"process\""), "text={text}");
+        assert!(text.contains("\"localPort\": 0"), "text={text}");
+
+        let loaded = AppConfig::load(&path).unwrap();
+        assert!(loaded.services[0].is_process_only());
+        assert!(loaded.services[0].has_launch_exe());
+        assert_eq!(
+            loaded.services[0].probe_kind_enum(),
+            crate::probe::ProbeKind::Tcp,
+            "process 仍保持原有 tcp 兜底枚举，不新增 ProbeKind"
+        );
+
+        // process 配非 0 端口：归一成普通端口服务，保留端口，避免把端口服务变进程模式
+        let mut inconsistent = loaded.clone();
+        inconsistent.services[0].local_port = 8080;
+        let notes = normalize_config(&mut inconsistent);
+        assert_eq!(inconsistent.services[0].probe_kind, DEFAULT_PROBE_KIND);
+        assert_eq!(inconsistent.services[0].local_port, 8080);
+        assert!(!inconsistent.services[0].is_process_only());
+        assert!(notes.contains(&"services[].probeKind".to_string()), "notes={notes:?}");
+
+        // 普通探测配 0 端口：不擅自猜成进程模式（旧配置/导入交给校验拒绝）
+        let mut ordinary = AppConfig::default();
+        ordinary.services.push(LocalService {
+            id: "svc-old".into(),
+            name: "旧配置".into(),
+            local_port: 0,
+            probe_kind: DEFAULT_PROBE_KIND.into(),
+            launch: Some(LaunchSpec {
+                exe: "C:/a/app.exe".into(),
+                args: String::new(),
+                workdir: None,
+            }),
+            watch: false,
+            autostart: false,
+            note: None,
+        });
+        let notes = normalize_config(&mut ordinary);
+        assert_eq!(ordinary.services[0].probe_kind, DEFAULT_PROBE_KIND);
+        assert!(!ordinary.services[0].is_process_only());
+        assert!(notes.is_empty(), "不该偷偷改模式：notes={notes:?}");
+    }
+
 }

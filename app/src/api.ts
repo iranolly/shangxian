@@ -25,6 +25,8 @@ export interface ServiceView {
   id: string;
   name: string;
   localPort: number;
+  /** 无端口常驻进程：只看程序是否存活，localPort 固定为 0，不参与隧道发布 */
+  processOnly?: boolean;
   status: ServiceStatus;
   watch: boolean;
   autostart: boolean;
@@ -241,6 +243,8 @@ export interface ServiceInput {
   id?: string | null;
   name: string;
   localPort: number;
+  /** 无端口常驻进程：true 时 localPort 必须为 0，且必须填 launchExe */
+  processOnly?: boolean;
   launchExe?: string | null;
   launchArgs?: string | null;
   launchWorkdir?: string | null;
@@ -387,6 +391,7 @@ function normalizeApp(raw?: Partial<AppView> | null): AppView {
 function normalizeService(raw: ServiceView): ServiceView {
   return {
     ...raw,
+    processOnly: raw.processOnly === true,
     health: raw.health === "up" || raw.health === "down" ? raw.health : "unknown",
     lastFailure: raw.lastFailure ?? null,
     logOverflowed: raw.logOverflowed === true,

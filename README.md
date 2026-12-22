@@ -78,6 +78,7 @@ cli ports --json           # 本机正在监听的端口（带进程名和程序
 cli tunnel start <id>      # 开始发布；stop 暂停（要确认）
 cli tunnel check <id>      # 去云端核对实际生效的访问保护（密码 / IP 白名单）
 cli service start <id>     # 拉起本机服务；stop 停止；edit 改配置
+cli service add --name 常驻进程 --process-only --exe <程序>   # 无端口常驻进程（不监听端口，只看护进程；--exe 必填）
 cli nginx <隧道id>         # 生成要贴到云端面板的 nginx 片段
 
 # 体检 / 排查
@@ -103,6 +104,7 @@ cli guide                  # 给 AI agent 的速查说明
 - 危险操作（暂停/删除隧道、删除服务/服务器、停全部、重置指纹、导入配置）会确认：交互终端问 `y/N`，非交互（脚本/agent）必须加 `--yes`，不加就先拒绝不动手。
 - `--access` 只认 `password` / `ip` / `none`，拼错直接报错（不会悄悄变成「无保护」）；访问密码在你电脑上算好（优先 bcrypt，服务器不支持时自动用兼容格式），密码本身不碰服务器；不想让密码出现在命令行里就用 `cli server hash-password`（密码走标准输入，不回显）。
 - 应用没在跑时，只读命令会退回直接读配置文件（状态标 `unknown`）；要改东西先 `cli app start`。`cli doctor` 离线也能跑，`cli app stop-all` 没在跑时直接退出码 0。
+- 无端口常驻进程（版本 0.6.7）：`cli service add --process-only --exe <程序>` 登记；`--port` 与 `--process-only` 只能二选一，`--exe` 必填。它没有本机端口，不能发布成隧道；`service edit` 保持原模式、不能给无端口进程服务设 `--port`。不做定时调度，也不支持启动后马上自己退出的脱离式进程（看护会当成挂了）。
 - 它是通过本机回环端口 + 一张通行证（数据目录里的 `ctl.json`）跟应用说话的，外面连不进来。
 
 ## 目录结构

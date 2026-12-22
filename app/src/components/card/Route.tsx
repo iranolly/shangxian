@@ -135,8 +135,9 @@ export function Route({ tunnel, serverName, lock, noUrlText = "还没配网址" 
   const s = routeStates(tunnel);
   const url = tunnel.url?.trim() || "";
   const urlText = url || noUrlText;
+  const noPort = tunnel.localPort <= 0;
   const label = [
-    `本机 ${tunnel.localPort}`,
+    noPort ? "本机无端口" : `本机 ${tunnel.localPort}`,
     `云端 ${serverName} ${tunnel.remotePort}`,
     url ? `网址 ${url}` : "还没配网址",
   ].join("，");
@@ -145,7 +146,7 @@ export function Route({ tunnel, serverName, lock, noUrlText = "还没配网址" 
     <div className="route" role="group" aria-label={label}>
       <div className={`route-node local${s.localBad ? " bad" : ""}`}>
         <div className="role">本机</div>
-        <div className="value">{tunnel.localPort}</div>
+        <div className="value">{noPort ? "无端口" : tunnel.localPort}</div>
         <div className="sub" title={tunnel.serviceName}>
           {tunnel.serviceName}
         </div>

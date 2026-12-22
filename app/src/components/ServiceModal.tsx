@@ -82,8 +82,9 @@ export function ServiceModal({
   const configTrusted = useStore((s) => s.app.configTrusted);
   const [name, setName] = useState(service?.name ?? "");
   const [nameEdited, setNameEdited] = useState(Boolean(service));
+  const [processOnly, setProcessOnly] = useState(service?.processOnly === true);
   const [localPort, setLocalPort] = useState(
-    service ? String(service.localPort) : "",
+    service && !service.processOnly ? String(service.localPort) : "",
   );
   const [launchExe, setLaunchExe] = useState(service?.launchExe ?? "");
   const [launchArgs, setLaunchArgs] = useState(service?.launchArgs ?? "");
@@ -254,7 +255,7 @@ export function ServiceModal({
   const pick = (p: LocalPort) => {
     // 这个端口已经登记在别的服务名下 → 直接切到那台服务的编辑界面
     const owner = services.find(
-      (s) => s.localPort === p.port && s.id !== service?.id,
+      (s) => !s.processOnly && s.localPort === p.port && s.id !== service?.id,
     );
     if (owner && onSwitchToEdit) {
       onSwitchToEdit(owner.id);
@@ -276,9 +277,15 @@ export function ServiceModal({
     void inspect(p.port, p.pid ?? null);
   };
 
+  /** 切换服务类型：不清空自动读取的输入和相关确认，避免绕过敏感参数告警门槛 */
+  const switchMode = (next: boolean) => {
+    setProcessOnly(next);
+    setError("");
+  };
+
   /** 从「已登记端口」跳过来：打开后自动读取补全一次 */
   useEffect(() => {
-    if (!autoRead || autoReadDone.current || !service) return;
+    if (!autoRead || autoReadDone.current || !service || service.processOnly) return;
     if (ports === null) return;
     autoReadDone.current = true;
     const row = ports.find((p) => p.port === service.localPort);
@@ -326,19 +333,25 @@ export function ServiceModal({
       warningRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
-    const port = Number(localPort);
+    const port = processOnly ? 0 : Number(localPort);
     if (!name.trim()) {
       setError("名称不能为空，请填写易于识别的名称（例如 pi-web）");
       return;
     }
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    if (processOnly) {
+      if (!launchExe.trim()) {
+        setError("无端口常驻进程必须填写启动程序");
+        return;
+      }
+    } else if (!Number.isInteger(port) || port < 1 || port > 65535) {
       setError("本机端口需填写 1~65535 的数字");
       return;
     }
-    // 编辑时改动启动方式：保存后旧进程照旧跑，界面提示「下次重启才生效」
+    // 编辑时改动启动方式或服务类型：保存后旧进程照旧跑，界面提示「下次重启才生效」
     const launchChanged =
       !!service &&
-      (normLaunch(launchExe) !== normLaunch(service.launchExe) ||
+      ((service.processOnly === true) !== processOnly ||
+        normLaunch(launchExe) !== normLaunch(service.launchExe) ||
         normLaunch(launchArgs) !== normLaunch(service.launchArgs) ||
         normLaunch(launchWorkdir) !== normLaunch(service.launchWorkdir));
     setBusy(true);
@@ -347,6 +360,7 @@ export function ServiceModal({
         id: service?.id ?? null,
         name: name.trim(),
         localPort: port,
+        processOnly,
         launchExe: launchExe.trim() || null,
         launchArgs: launchArgs.trim() || null,
         launchWorkdir: launchWorkdir.trim() || null,
@@ -377,16 +391,48 @@ export function ServiceModal({
           </h2>
           <p
             className="modal-sub"
-            title="本机服务即这台电脑上的程序：填写端口和启动方式后，才能启动和看护。"
+            title={
+              processOnly
+                ? "无端口常驻进程：只看程序是否存活，不参与隧道发布。"
+                : "本机服务即这台电脑上的程序：填写端口和启动方式后，才能启动和看护。"
+            }
           >
-            这台电脑上的程序，填写端口和启动方式。
+            {processOnly
+              ? "这台电脑上的常驻程序，只看程序是否存活。"
+              : "这台电脑上的程序，填写端口和启动方式。"}
           </p>
         </div>
 
         <div className="modal-body">
           {error && <div className="error-line">{error}</div>}
 
-          <div className="field-row">
+          <div className="field">
+            <label className="field-label">服务类型</label>
+            <div className="option-list" role="radiogroup" aria-label="服务类型">
+              <label className={`option ${!processOnly ? "selected" : ""}`}>
+                <input
+                  type="radio"
+                  name="service-mode"
+                  checked={!processOnly}
+                  onChange={() => switchMode(false)}
+                />
+                <span className="option-text">端口模式</span>
+                <span className="option-hint">通过本机端口访问，可发布隧道</span>
+              </label>
+              <label className={`option ${processOnly ? "selected" : ""}`}>
+                <input
+                  type="radio"
+                  name="service-mode"
+                  checked={processOnly}
+                  onChange={() => switchMode(true)}
+                />
+                <span className="option-text">无端口常驻进程</span>
+                <span className="option-hint">只看程序是否存活，不参与隧道发布</span>
+              </label>
+            </div>
+          </div>
+
+          <div className={processOnly ? undefined : "field-row"}>
             <div className="field">
               <label className="field-label">
                 名称
@@ -405,26 +451,29 @@ export function ServiceModal({
                 }}
               />
             </div>
-            <div className="field">
-              <label className="field-label">
-                本机端口
-                {autoFilled.localPort && (
-                  <span className="auto-tag">自动读取 · 未验证</span>
-                )}
-              </label>
-              <input
-                className="input mono"
-                inputMode="numeric"
-                placeholder="例如 8080"
-                value={localPort}
-                onChange={(e) => {
-                  setLocalPort(e.target.value);
-                  unmark("localPort");
-                }}
-              />
-            </div>
+            {!processOnly && (
+              <div className="field">
+                <label className="field-label">
+                  本机端口
+                  {autoFilled.localPort && (
+                    <span className="auto-tag">自动读取 · 未验证</span>
+                  )}
+                </label>
+                <input
+                  className="input mono"
+                  inputMode="numeric"
+                  placeholder="例如 8080"
+                  value={localPort}
+                  onChange={(e) => {
+                    setLocalPort(e.target.value);
+                    unmark("localPort");
+                  }}
+                />
+              </div>
+            )}
           </div>
 
+          {!processOnly && (
           <div className="field">
             <label className="field-label">
               本机正在监听的端口（点击即可自动填写）
@@ -439,7 +488,7 @@ export function ServiceModal({
               <div className="port-picker">
                 {ports.map((p) => {
                   const owner = services.find(
-                    (s) => s.localPort === p.port && s.id !== service?.id,
+                    (s) => !s.processOnly && s.localPort === p.port && s.id !== service?.id,
                   );
                   return (
                     <div
@@ -471,6 +520,7 @@ export function ServiceModal({
               <p className="field-hint hint">读取该程序的启动方式中…</p>
             )}
           </div>
+          )}
 
           {warnings.length > 0 && (
             <div
@@ -514,7 +564,7 @@ export function ServiceModal({
 
           <div className="field">
             <label className="field-label">
-              启动程序（可留空 = 仅监控，不启动）
+              {processOnly ? "启动程序（必填）" : "启动程序（可留空 = 仅监控，不启动）"}
               {autoFilled.launchExe && (
                 <span className="auto-tag">自动读取 · 未验证</span>
               )}
@@ -534,10 +584,16 @@ export function ServiceModal({
                 }
               }}
             />
-            {!launchExe.trim() && (
+            {processOnly ? (
               <p className="field-hint hint">
-                留空 = 只看状态
+                无端口只看程序是否存活，需由本程序启动并保持常驻。
               </p>
+            ) : (
+              !launchExe.trim() && (
+                <p className="field-hint hint">
+                  留空 = 只看状态
+                </p>
+              )
             )}
           </div>
 

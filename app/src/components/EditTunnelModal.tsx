@@ -24,6 +24,8 @@ export function EditTunnelModal({ tunnel, onClose, onSaved, onNeedNginx }: Props
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalA11y(dialogRef, onClose);
   const configTrusted = useStore((s) => s.app.configTrusted);
+  const service = useStore((s) => s.byServiceId[tunnel.serviceId]);
+  const noPort = service?.processOnly === true || tunnel.localPort <= 0;
   const [name, setName] = useState(tunnel.name);
   const [remotePort, setRemotePort] = useState(String(tunnel.remotePort));
   const [url, setUrl] = useState(tunnel.url ?? "");
@@ -85,7 +87,8 @@ export function EditTunnelModal({ tunnel, onClose, onSaved, onNeedNginx }: Props
             className="modal-sub"
             title="修改端口保存后会断开重连一次，并需重新粘贴云端配置；访问保护（网页密码 / IP 白名单）请在隧道卡片上点击保护状态修改。"
           >
-            本机服务：{tunnel.serviceName}（本机端口 {tunnel.localPort}）。
+            本机服务：{tunnel.serviceName}
+            {noPort ? "" : `（本机端口 ${tunnel.localPort}）`}。
           </p>
         </div>
         <div className="modal-body">

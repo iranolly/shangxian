@@ -75,7 +75,8 @@ export function TitleBar({ onOpenSettings }: Props = {}) {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const win = getCurrentWindow();
+  // 普通浏览器预览没有 Tauri 运行时，直接取窗口会读不到 metadata 而崩溃
+  const win = inTauri ? getCurrentWindow() : null;
 
   return (
     <div className="titlebar" data-tauri-drag-region>
@@ -109,7 +110,7 @@ export function TitleBar({ onOpenSettings }: Props = {}) {
         <button
           className="tb-btn"
           aria-label="最小化"
-          onClick={() => void win.minimize()}
+          onClick={() => void win?.minimize()}
         >
           <svg viewBox="0 0 10 10" aria-hidden="true">
             <line x1="1" y1="5.5" x2="9" y2="5.5" />
@@ -119,7 +120,7 @@ export function TitleBar({ onOpenSettings }: Props = {}) {
           ref={maxRef}
           className={`tb-btn ${maxHover ? "hover" : ""}`}
           aria-label={maximized ? "还原" : "最大化"}
-          onClick={() => void win.toggleMaximize()}
+          onClick={() => void win?.toggleMaximize()}
         >
           {maximized ? (
             <svg viewBox="0 0 10 10" aria-hidden="true">
@@ -135,7 +136,7 @@ export function TitleBar({ onOpenSettings }: Props = {}) {
         <button
           className="tb-btn tb-close"
           aria-label="关闭"
-          onClick={() => void win.close()}
+          onClick={() => void win?.close()}
         >
           <svg viewBox="0 0 10 10" aria-hidden="true">
             <path d="M1.2 1.2l7.6 7.6M8.8 1.2L1.2 8.8" />

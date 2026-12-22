@@ -483,6 +483,15 @@ button.route-lock:hover span {
   font-variant-numeric: tabular-nums;
 }
 
+.port-chip.is-mode {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.2;
+  padding: 7px 9px;
+  align-items: center;
+  white-space: nowrap;
+}
+
 .port-chip .label {
   font-family: var(--font-ui);
   font-size: 12px;
@@ -531,6 +540,18 @@ button.route-lock:hover span {
   align-items: center;
   gap: 14px;
   flex: none;
+}
+
+/* 窄窗口：右侧开关换到下一行，程序名不再被挤成省略号 */
+@media (max-width: 720px) {
+  .svc-body {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .svc-prog {
+    flex: 1 1 160px;
+  }
 }
 
 .svc-foot {

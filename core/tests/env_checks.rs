@@ -256,6 +256,7 @@ fn service_and_tunnel_validations() {
             id: None,
             name: "服务A".into(),
             local_port: 8080,
+            process_only: false,
             launch_exe: None,
             launch_args: None,
             launch_workdir: None,
@@ -272,6 +273,7 @@ fn service_and_tunnel_validations() {
             id: None,
             name: "服务B".into(),
             local_port: 8080,
+            process_only: false,
             launch_exe: None,
             launch_args: None,
             launch_workdir: None,
@@ -369,14 +371,16 @@ fn service_and_tunnel_validations() {
 
 #[test]
 fn local_service_start_stop_and_watch() {
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::path::PathBuf;
     use std::process::Command;
     use std::thread::sleep;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use shangxian_core::config::AppConfig;
     use shangxian_core::guardian::{Guardian, ServiceInput};
 
-    // 找一个 python 当"本机服务"（起个只监听本机的静态站点）
+    // 找一个 python 当"本机服务"（运行一个小型回环测试服务）
     let python = ["python", "python3"]
         .into_iter()
         .find(|p| Command::new(p).arg("--version").output().is_ok());
@@ -385,24 +389,105 @@ fn local_service_start_stop_and_watch() {
         return;
     };
 
-    let dir = std::env::temp_dir().join("sx-localsvc-test");
+    // 每次测试用唯一临时目录，避免与旧进程/并行测试互相踩文件。
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "sx-localsvc-test-{}-{ns}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+
+    // 选一个当前空闲的本机端口交给测试服务绑定。
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("找不到空闲本机端口");
+        listener.local_addr().unwrap().port()
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let script = dir.join("loopback_service.py");
+    let exit_file = dir.join("exit-first.pid");
+    let stop_file = dir.join("helper.stop");
+
+    // 小型 Python 回环服务：只监听本机端口；收到测试通知（目标 PID 是自己）后自行
+    // 非 0 退出；带 60 秒自退出上限，并轮询 stop 文件，测试失败时也能自行清理。
+    let helper_source = r#"
+import os
+import socket
+import sys
+import time
+
+port = int(sys.argv[1])
+exit_file = sys.argv[2]
+stop_file = sys.argv[3]
+pid = os.getpid()
+deadline = time.monotonic() + 60.0
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(("127.0.0.1", port))
+srv.listen(16)
+srv.setblocking(False)
+try:
+    while time.monotonic() < deadline:
+        if os.path.exists(stop_file):
+            sys.exit(0)
+        try:
+            with open(exit_file, "r", encoding="utf-8") as f:
+                target = f.read().strip()
+        except OSError:
+            target = ""
+        if target == str(pid):
+            # 第一次进程按测试通知自行异常退出，不依赖外部终止。
+            os._exit(17)
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        time.sleep(0.05)
+finally:
+    try:
+        srv.close()
+    except OSError:
+        pass
+"#;
+    std::fs::write(&script, helper_source).expect("写 Python 测试服务失败");
+
+    // 测试失败/提前退出时写停止信号，让辅助进程自己退出（不终止任何外部进程）。
+    struct StopOnDrop(PathBuf);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "stop");
+        }
+    }
+    let _stop_guard = StopOnDrop(stop_file.clone());
+
     let mut g = Guardian::new(
         AppConfig::default(),
         dir.join("config.json"),
         dir.join("logs"),
         std::sync::Arc::new(shangxian_core::log::NullReporter),
     );
-
-    let port = 18091;
     let id = g
         .save_service(ServiceInput {
             id: None,
             name: "本机站点".into(),
             local_port: port,
+            process_only: false,
             launch_exe: Some(python.to_string()),
-            launch_args: Some(format!("-m http.server {port} --bind 127.0.0.1")),
+            launch_args: Some(format!(
+                "\"{}\" {} \"{}\" \"{}\"",
+                script.display(),
+                port,
+                exit_file.display(),
+                stop_file.display()
+            )),
             launch_workdir: Some(dir.display().to_string()),
             watch: true,
             autostart: false,
@@ -423,23 +508,45 @@ fn local_service_start_stop_and_watch() {
     }
     assert!(running, "服务应该起来并且端口通：{:?}", g.snapshot()[0]);
     let pid1 = g.service_pid(&id).expect("应该有进程号");
+    assert!(
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok(),
+        "第一次测试服务应该监听 127.0.0.1:{port}"
+    );
 
-    // 看护：从外面把进程杀掉（不是用户点停止）→ 应该自动拉起来
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid1.to_string(), "/F"])
-        .output();
-    let mut restarted = false;
+    // 看护：写文件通知第一次进程自行异常退出（不是用户点停止）→ 应该自动拉起来
+    let tmp_exit = exit_file.with_extension("tmp");
+    std::fs::write(&tmp_exit, pid1.to_string()).expect("写退出通知失败");
+    std::fs::rename(&tmp_exit, &exit_file).expect("提交退出通知失败");
+    let mut pid2 = None;
     for _ in 0..80 {
         g.poll();
-        if let Some(pid2) = g.service_pid(&id) {
-            if pid2 != pid1 && g.snapshot()[0].status == "running" {
-                restarted = true;
+        if let Some(pid) = g.service_pid(&id) {
+            if pid != pid1 && g.snapshot()[0].status == "running" {
+                pid2 = Some(pid);
                 break;
             }
         }
         sleep(Duration::from_millis(250));
     }
-    assert!(restarted, "进程被杀后应该被看护自动拉起来：{:?}", g.snapshot()[0]);
+    let pid2 = pid2.unwrap_or_else(|| {
+        panic!(
+            "第一次进程自行异常退出后应该被看护用新进程拉起：{:?}",
+            g.snapshot()[0]
+        )
+    });
+    assert_ne!(pid2, pid1, "看护重启后应该是新的进程号");
+    let mut restarted_listening = false;
+    for _ in 0..20 {
+        if TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok() {
+            restarted_listening = true;
+            break;
+        }
+        sleep(Duration::from_millis(100));
+    }
+    assert!(
+        restarted_listening,
+        "看护重启后的新进程应该监听 127.0.0.1:{port}"
+    );
 
     // 用户点停止 → 停掉且不再自动拉起
     g.stop_service(&id, false, None).unwrap();
@@ -453,10 +560,32 @@ fn local_service_start_stop_and_watch() {
     }
     assert_eq!(g.snapshot()[0].status, "stopped");
     assert!(g.service_pid(&id).is_none(), "用户停了就不该有进程");
+    // 多等超过一次重试退避的时间，确认手动停止不会被看护重新拉起。
+    for _ in 0..20 {
+        g.poll();
+        assert_eq!(
+            g.snapshot()[0].status,
+            "stopped",
+            "用户手动停止后看护不应再拉起：{:?}",
+            g.snapshot()[0]
+        );
+        assert!(
+            g.service_pid(&id).is_none(),
+            "用户手动停止后不应再出现服务进程"
+        );
+        assert!(
+            TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
+            "用户手动停止后端口不应再监听"
+        );
+        sleep(Duration::from_millis(200));
+    }
 
     // 服务日志里能看到看护记录
     let log = g.service_log_tail(&id, 100);
     assert!(log.contains("看护"), "服务日志里应该有看护记录：{log}");
+
+    drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -484,6 +613,7 @@ fn monitor_only_service_reports_port_state() {
             id: None,
             name: "手动开的服务".into(),
             local_port: 18093,
+            process_only: false,
             launch_exe: None,
             launch_args: None,
             launch_workdir: None,
@@ -558,6 +688,7 @@ fn update_tunnel_merges_access_detail() {
             id: None,
             name: "服务A".into(),
             local_port: 18094,
+            process_only: false,
             launch_exe: None,
             launch_args: None,
             launch_workdir: None,
@@ -685,6 +816,7 @@ fn update_tunnel_password_toggle_semantics() {
             id: None,
             name: "服务B".into(),
             local_port: 18096,
+            process_only: false,
             launch_exe: None,
             launch_args: None,
             launch_workdir: None,

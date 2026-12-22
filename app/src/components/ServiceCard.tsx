@@ -5,7 +5,7 @@
 import { memo } from "react";
 
 import type { ServiceView } from "../api";
-import { SERVICE_STATUS_META } from "../copy/status";
+import { serviceStatusMeta } from "../copy/status";
 import { actions } from "../store/actions";
 import { usePending } from "../store/pendingStore";
 import { useService } from "../store/useStore";
@@ -33,6 +33,7 @@ function baseName(path: string): string {
 
 /** 端口方块的语气：坏状态自己变色，形状（等宽大号数字）不变 */
 function portTone(service: ServiceView): "bad" | "warn" | "idle" | undefined {
+  if (service.processOnly) return undefined;
   if (service.status === "failed" || service.status === "not_listening") return "bad";
   if (service.status === "running" && service.health === "down") return "warn";
   if (service.status === "stopped" || service.status === "starting") return "idle";
@@ -49,15 +50,16 @@ function ServiceBody({ service, ...props }: Props & { service: ServiceView }) {
   const { serviceId, selectable, onStop, onEdit, onLogs, onRemove, onOpenTunnels } = props;
   const pending = usePending(`service:${serviceId}`);
   const selected = useIsSelected("services", serviceId);
-  const meta = SERVICE_STATUS_META[service.status];
+  const processOnly = service.processOnly === true;
+  const meta = serviceStatusMeta(service.status, processOnly);
   // 没填启动程序 = 只监控：看护 / 开机自启都用不上
   const noLaunch = !service.launchExe;
   const isUp =
     service.status === "starting" ||
     service.status === "running" ||
     service.status === "not_listening";
-  /** 没在跑，但端口上已经有别的程序在听 */
-  const occupied = !isUp && service.health === "up";
+  /** 没在跑，但端口上已经有别的程序在听（无端口模式不适用） */
+  const occupied = !processOnly && !isUp && service.health === "up";
 
   return (
     <article className="card" data-pending={pending ? "true" : undefined}>
@@ -116,20 +118,30 @@ function ServiceBody({ service, ...props }: Props & { service: ServiceView }) {
       </div>
 
       <div className="svc-body">
-        <span
-          className="port-chip"
-          data-tone={portTone(service)}
-          title={
-            service.status === "running" && service.health === "up"
-              ? "这个端口能连上"
-              : service.status === "running" && service.health === "down"
-                ? "程序在跑，但端口连不上"
-                : undefined
-          }
-        >
-          <span className="label">端口</span>
-          {service.localPort}
-        </span>
+        {processOnly ? (
+          <span
+            className="port-chip is-mode"
+            title="无端口：只看程序是否存活"
+          >
+            <span className="label">无端口</span>
+            常驻进程
+          </span>
+        ) : (
+          <span
+            className="port-chip"
+            data-tone={portTone(service)}
+            title={
+              service.status === "running" && service.health === "up"
+                ? "这个端口能连上"
+                : service.status === "running" && service.health === "down"
+                  ? "程序在跑，但端口连不上"
+                  : undefined
+            }
+          >
+            <span className="label">端口</span>
+            {service.localPort}
+          </span>
+        )}
 
         <span className="svc-prog">
           <span className="v" title={service.launchExe ?? undefined}>
@@ -168,7 +180,7 @@ function ServiceBody({ service, ...props }: Props & { service: ServiceView }) {
             <span>开机自启</span>
           </label>
 
-          {service.tunnelCount > 0 ? (
+          {processOnly ? null : service.tunnelCount > 0 ? (
             <button
               className="link-btn tunnel-count"
               title={service.tunnelNames.join("、")}

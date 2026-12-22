@@ -382,6 +382,16 @@ pub fn insert_restored(cfg: &AppConfig, rec: &TrashRecord) -> Result<AppConfig, 
                     missing.join("、")
                 ));
             }
+            // 撤销是绕过导入校验的另一条入口：被引用的服务已改成无端口常驻进程时，
+            // 不能把隧道恢复成引用它（进程服务不参与发布）。
+            if let Some(service) = next.service(&tunnel.service_id) {
+                if service.is_process_only() || service.local_port == 0 {
+                    return Err(format!(
+                        "无法撤销：这条隧道关联的本机服务「{}」是无端口常驻进程，不能用于发布隧道；请先把该服务改回端口模式或重新选择服务",
+                        service.name
+                    ));
+                }
+            }
             // 恢复后一律暂停
             tunnel.enabled = false;
             next.tunnels.push(tunnel);
@@ -1469,4 +1479,43 @@ mod tests {
         // 西八区：UTC 10-09 凌晨其实是当地 10-08
         assert_eq!(day_key_from_ms(1_759_971_200_000, -480), "2025-10-08");
     }
+
+    #[test]
+    fn undo_tunnel_rejects_process_only_service() {
+        let mut cfg = AppConfig::default();
+        cfg.servers.push(ServerConfig {
+            id: "srv-1".into(),
+            name: "香港-1".into(),
+            host: "a.example.com".into(),
+            ssh_port: 22,
+            user: "root".into(),
+            key_path: None,
+            vhost_dir: None,
+        });
+        cfg.services.push(LocalService {
+            id: "svc-p".into(),
+            name: "常驻".into(),
+            local_port: 0,
+            probe_kind: config::PROBE_KIND_PROCESS.into(),
+            launch: Some(config::LaunchSpec {
+                exe: "C:/a/app.exe".into(),
+                args: String::new(),
+                workdir: None,
+            }),
+            watch: true,
+            autostart: false,
+            note: None,
+        });
+        let item = serde_json::json!({
+            "id": "tun-9", "name": "旧站", "serviceId": "svc-p", "serverId": "srv-1",
+            "remotePort": 18081, "url": null, "keyPath": null, "access": [],
+            "accessUser": null, "accessHash": null, "accessDetail": null,
+            "enabled": true, "preset": "web"
+        });
+        let rec = new_trash("tunnel", item, BTreeMap::new(), 1000);
+        let err = insert_restored(&cfg, &rec).unwrap_err();
+        assert!(err.contains("无端口常驻进程"), "err={err}");
+        assert!(err.contains("不能用于发布隧道"), "err={err}");
+    }
+
 }

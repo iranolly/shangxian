@@ -129,6 +129,7 @@ fn service_to_export(service: &LocalService) -> Value {
         "id": service.id,
         "name": service.name,
         "localPort": service.local_port,
+        "probeKind": service.probe_kind,
         "launch": launch,
         "watch": service.watch,
         "autostart": service.autostart,
@@ -275,6 +276,15 @@ pub fn plan_import(
         )?,
     };
 
+    // replace 可能把已有无端口常驻进程整个移除：导入在 guardian 写盘前就会先落盘，
+    // 直接移除会丢掉运行中/身份未知进程的管理入口，必须先在本机服务页安全移除。
+    reject_replace_removing_process_services(current, &result, mode)?;
+    // 归一化前先卡住自相矛盾的进程服务（标记 process 却填了端口），避免被归一化成
+    // 普通端口服务后静默接受；其余归一化（刷新间隔/静音/preset/未知探测方式）照旧。
+    reject_inconsistent_process_services(&result)?;
+    // 已有服务 id 相同但在「端口模式 ↔ 无端口常驻进程」之间切换：拒绝整次导入，
+    // 避免绕过运行中服务的用户停止判断，导致误停或重复拉起。
+    reject_service_mode_switches(current, &result)?;
     // 归一化（刷新间隔夹范围、静音时段回默认、preset 回 web）
     config::normalize_config(&mut result);
 
@@ -727,6 +737,78 @@ fn count_replace<T: Serialize>(
     }
 }
 
+/// 导入结果的进程服务自洽性预检（在归一化之前跑）：
+/// 标记成 `probeKind=process` 的服务必须配 `localPort=0` 且填了非空启动程序。
+fn reject_inconsistent_process_services(cfg: &AppConfig) -> Result<(), String> {
+    for service in &cfg.services {
+        if service.probe_kind != config::PROBE_KIND_PROCESS {
+            continue;
+        }
+        if service.local_port != 0 {
+            return Err(format!(
+                "导入失败：无端口常驻进程「{}」的本机端口必须为 0（当前为 {}）",
+                service.name, service.local_port
+            ));
+        }
+        if !service.has_launch_exe() {
+            return Err(format!(
+                "导入失败：无端口常驻进程「{}」必须填写启动程序（launch.exe）",
+                service.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 整体替换导入若会移除已有的无端口常驻进程，直接拒绝（提示先从服务页安全移除）。
+fn reject_replace_removing_process_services(
+    current: &AppConfig,
+    result: &AppConfig,
+    mode: ImportMode,
+) -> Result<(), String> {
+    if mode != ImportMode::Replace {
+        return Ok(());
+    }
+    for old in &current.services {
+        if old.probe_kind == config::PROBE_KIND_PROCESS && result.service(&old.id).is_none() {
+            return Err(format!(
+                "导入失败：整体替换导入会移除已有的无端口常驻进程「{}」；为避免丢失运行入口或误停，请先在「本机服务」页停止并安全移除该服务后再导入",
+                old.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 导入结果里已有服务（同 id）不允许在端口模式与无端口常驻进程之间切换：
+/// 模式切换必须在「本机服务」里手动完成（先停服务再改），导入只做同模式更新。
+fn reject_service_mode_switches(current: &AppConfig, result: &AppConfig) -> Result<(), String> {
+    for service in &result.services {
+        let Some(old) = current.service(&service.id) else {
+            continue;
+        };
+        let old_process = old.probe_kind == config::PROBE_KIND_PROCESS;
+        let new_process = service.probe_kind == config::PROBE_KIND_PROCESS;
+        if old_process != new_process {
+            let from = if old_process {
+                "无端口常驻进程"
+            } else {
+                "端口模式"
+            };
+            let to = if new_process {
+                "无端口常驻进程"
+            } else {
+                "端口模式"
+            };
+            return Err(format!(
+                "导入失败：本机服务「{}」会在导入中从{}切换为{}；为避免误停或重复拉起，不能在导入里切换服务模式，请先在本机服务页手动完成模式切换后再导入",
+                service.name, from, to
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 结果配置的完整性校验（all-or-nothing）：重复 id、引用的服务/服务器、
 /// 端口重复或为 0；顺手收集「密码没带哈希」这类 warning。
 fn validate_config(cfg: &AppConfig, warnings: &mut Vec<String>) -> Result<(), String> {
@@ -735,13 +817,22 @@ fn validate_config(cfg: &AppConfig, warnings: &mut Vec<String>) -> Result<(), St
     unique_ids(&cfg.services, "本机服务")?;
     unique_ids(&cfg.tunnels, "隧道")?;
 
-    // 2) 隧道引用必须存在
+    // 2) 隧道引用必须存在，且不能引用无端口常驻进程（进程服务不参与隧道发布）
     for tunnel in &cfg.tunnels {
-        if cfg.service(&tunnel.service_id).is_none() {
-            return Err(format!(
-                "导入失败：隧道「{}」指向的本机服务（{}）不在导入内容中；请补上服务后重新导入",
-                tunnel.name, tunnel.service_id
-            ));
+        match cfg.service(&tunnel.service_id) {
+            None => {
+                return Err(format!(
+                    "导入失败：隧道「{}」指向的本机服务（{}）不在导入内容中；请补上服务后重新导入",
+                    tunnel.name, tunnel.service_id
+                ));
+            }
+            Some(service) if service.probe_kind == config::PROBE_KIND_PROCESS => {
+                return Err(format!(
+                    "导入失败：隧道「{}」指向的是无端口常驻进程「{}」，不能用于发布隧道；请改指向带本机端口的服务",
+                    tunnel.name, service.name
+                ));
+            }
+            Some(_) => {}
         }
         if cfg.servers.iter().all(|s| s.id != tunnel.server_id) {
             return Err(format!(
@@ -763,9 +854,24 @@ fn validate_config(cfg: &AppConfig, warnings: &mut Vec<String>) -> Result<(), St
         }
     }
 
-    // 4) 本机端口：不能是 0，不能重复
+    // 4) 本机端口：普通服务不能是 0、不能重复；无端口常驻进程固定为 0（可多台）
     let mut local_ports: std::collections::BTreeMap<u16, String> = std::collections::BTreeMap::new();
     for service in &cfg.services {
+        if service.probe_kind == config::PROBE_KIND_PROCESS {
+            if service.local_port != 0 {
+                return Err(format!(
+                    "导入失败：无端口常驻进程「{}」的本机端口必须为 0（当前为 {}）",
+                    service.name, service.local_port
+                ));
+            }
+            if !service.has_launch_exe() {
+                return Err(format!(
+                    "导入失败：无端口常驻进程「{}」必须填写启动程序（launch.exe）",
+                    service.name
+                ));
+            }
+            continue;
+        }
         if service.local_port == 0 {
             return Err(format!(
                 "导入失败：本机服务「{}」的本机端口为 0，必须填写 1 到 65535",
@@ -1405,4 +1511,144 @@ mod tests {
         }
         assert!(value["added"].get("servers").is_some());
     }
+
+    // ---------- 无端口常驻进程的导入导出 ----------
+
+    #[test]
+    fn process_services_export_import_and_reject_invalid() {
+        let current = sample_config();
+        let doc = json!({
+            "version": 6,
+            "services": [
+                { "id": "svc-p1", "name": "常驻1", "localPort": 0, "probeKind": "process",
+                  "launch": { "exe": "C:/a/app1.exe", "args": "", "workdir": null },
+                  "watch": true, "autostart": false, "note": null },
+                { "id": "svc-p2", "name": "常驻2", "localPort": 0, "probeKind": "process",
+                  "launch": { "exe": "C:/a/app2.exe", "args": "--x", "workdir": "D:/w" },
+                  "watch": false, "autostart": true, "note": "第二个无端口" }
+            ]
+        })
+        .to_string();
+        let (cfg, summary) = plan_import(&current, &doc, ImportMode::Replace).unwrap();
+        assert_eq!(summary.added.services, 2, "允许多个无端口服务");
+        assert!(cfg.services.iter().all(|s| s.is_process_only()));
+        assert_eq!(cfg.services[0].local_port, 0);
+
+        // 导出必须带 probeKind，导入导出往返后仍是进程模式
+        let exported = export_config(&cfg, true);
+        assert_eq!(exported["config"]["services"][0]["probeKind"], "process");
+        assert_eq!(exported["config"]["services"][0]["localPort"], 0);
+        let (round, _) = plan_import(
+            &AppConfig::default(),
+            &exported.to_string(),
+            ImportMode::Replace,
+        )
+        .unwrap();
+        assert_eq!(round.services.len(), 2);
+        assert!(round.services.iter().all(|s| s.is_process_only()));
+
+        // 进程服务缺启动程序 → 拒绝
+        let bad = json!({
+            "version": 6,
+            "services": [{ "id": "svc-p", "name": "没程序", "localPort": 0, "probeKind": "process" }]
+        })
+        .to_string();
+        let err = plan_import(&current, &bad, ImportMode::Replace).unwrap_err();
+        assert!(err.contains("启动程序"), "err={err}");
+
+        // 进程服务带非 0 端口 → 拒绝（归一化前先挡住）
+        let bad = json!({
+            "version": 6,
+            "services": [{ "id": "svc-p", "name": "带端口", "localPort": 9000, "probeKind": "process",
+                           "launch": { "exe": "C:/a/app.exe" } }]
+        })
+        .to_string();
+        let err = plan_import(&current, &bad, ImportMode::Replace).unwrap_err();
+        assert!(err.contains("必须为 0"), "err={err}");
+
+        // 隧道不能引用进程服务
+        let bad = json!({
+            "version": 6,
+            "servers": [{ "id": "srv-1", "name": "A", "host": "a.example.com", "user": "root" }],
+            "services": [{ "id": "svc-p", "name": "常驻", "localPort": 0, "probeKind": "process",
+                           "launch": { "exe": "C:/a/app.exe" } }],
+            "tunnels": [{ "id": "tun-p", "name": "错用", "serviceId": "svc-p", "serverId": "srv-1",
+                          "remotePort": 18080, "access": [], "preset": "web" }]
+        })
+        .to_string();
+        let err = plan_import(&current, &bad, ImportMode::Replace).unwrap_err();
+        assert!(err.contains("无端口常驻进程"), "err={err}");
+        assert!(err.contains("不能用于发布隧道"), "err={err}");
+    }
+
+
+    #[test]
+    fn import_rejects_service_mode_switches_for_merge_and_replace() {
+        let current = sample_config();
+        let process_service = json!({
+            "id": "svc-1",
+            "name": "相册",
+            "localPort": 0,
+            "probeKind": "process",
+            "launch": { "exe": "C:/a/app.exe", "args": "", "workdir": null },
+            "watch": true,
+            "autostart": false,
+            "note": null
+        });
+
+        // merge：已有 id 相同，端口模式 -> 进程模式必须拒绝
+        let doc = json!({
+            "version": 6,
+            "services": [process_service.clone()]
+        })
+        .to_string();
+        let err = plan_import(&current, &doc, ImportMode::Merge).unwrap_err();
+        assert!(err.contains("本机服务") && err.contains("模式"), "err={err}");
+        assert!(err.contains("不能"), "err={err}");
+
+        // replace：已有 id 相同，进程模式 -> 端口模式也必须拒绝
+        let mut process_current = sample_config();
+        process_current.tunnels.clear();
+        process_current.services[0].probe_kind = config::PROBE_KIND_PROCESS.into();
+        process_current.services[0].local_port = 0;
+        let normal_doc = json!({
+            "version": 6,
+            "servers": [],
+            "services": [{
+                "id": "svc-1", "name": "相册", "localPort": 8188,
+                "launch": { "exe": "C:/a/app.exe", "args": "", "workdir": null },
+                "watch": true, "autostart": false, "note": null
+            }],
+            "tunnels": []
+        })
+        .to_string();
+        let err = plan_import(&process_current, &normal_doc, ImportMode::Replace).unwrap_err();
+        assert!(err.contains("本机服务") && err.contains("模式"), "err={err}");
+        assert!(err.contains("无端口常驻进程"), "err={err}");
+    }
+
+
+    #[test]
+    fn replace_import_rejects_removing_existing_process_service() {
+        let mut current = sample_config();
+        current.tunnels.clear();
+        current.services[0].probe_kind = config::PROBE_KIND_PROCESS.into();
+        current.services[0].local_port = 0;
+        let doc = json!({
+            "version": 6,
+            "servers": [],
+            "services": [{
+                "id": "svc-2", "name": "新的端口服务", "localPort": 9000,
+                "launch": { "exe": "C:/a/app.exe", "args": "", "workdir": null },
+                "watch": false, "autostart": false, "note": null
+            }],
+            "tunnels": []
+        })
+        .to_string();
+        let err = plan_import(&current, &doc, ImportMode::Replace).unwrap_err();
+        assert!(err.contains("无端口常驻进程"), "err={err}");
+        assert!(err.contains("本机服务"), "err={err}");
+        assert!(err.contains("安全移除"), "err={err}");
+    }
+
 }

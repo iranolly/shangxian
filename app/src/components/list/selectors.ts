@@ -37,7 +37,7 @@ function matchesTunnel(state: AppState, tunnel: TunnelView, query: string): bool
     tunnel.name,
     tunnel.url ?? "",
     String(tunnel.remotePort),
-    String(tunnel.localPort),
+    tunnel.localPort > 0 ? String(tunnel.localPort) : "无端口",
     tunnel.serviceName,
     tunnelServerName(state, tunnel),
   ]
@@ -51,7 +51,7 @@ function matchesService(service: ServiceView, query: string): boolean {
   const q = normalize(query);
   const hay = [
     service.name,
-    String(service.localPort),
+    service.processOnly ? "无端口 常驻进程" : String(service.localPort),
     service.note ?? "",
     service.launchExe ?? "",
   ]
